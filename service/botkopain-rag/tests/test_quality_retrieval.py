@@ -46,6 +46,8 @@ GOLDEN = [
     # Régression 2026-12-06 (rapport utilisateur) : « Décris-moi le spawn en détail. »
     ("Décris-moi le spawn en détail.", "Un_Monde_Merveilleux/spawn.md"),
     ("décris-moi le spawn en détail.", "Un_Monde_Merveilleux/spawn.md"),
+    # Régression 2026-12-06 (rapport utilisateur) : synonymie « se battre » ↔ « tuer / arène »
+    ("peut-on se battre ?", "Un_Monde_Merveilleux/FAQ.md"),
 ]
 
 # Sources qui ne doivent JAMAIS répondre à la question.

@@ -84,6 +84,14 @@ ALIASES = {
     "potion": ["potions", "alchemy"],
     "fleur": ["flowers", "farming"],
     "fleurs": ["flowers", "farming"],
+    # Combat / PvP : le joueur dit « se battre », la doc dit « tuer / arène »
+    "battre": ["tuer", "pvp", "combat", "duel", "arene"],
+    "combattre": ["tuer", "pvp", "combat", "duel"],
+    "combat": ["pvp", "tuer", "arene", "duel"],
+    "pvp": ["combat", "tuer", "arene", "duel"],
+    "duel": ["combat", "pvp", "arene"],
+    "tuer": ["pvp", "combat", "mort"],
+    "arene": ["pvp", "combat", "duel"],
 }
 
 _TOKEN_RE = re.compile(r"[0-9a-z_]+", re.UNICODE)
@@ -151,12 +159,11 @@ class RagIndex:
     def close(self) -> None:
         self._db.close()
 
-    def search(self, query: str, k: int = 5, min_rel_score: float = 0.2, max_per_doc: int = 3) -> list[Hit]:
-        """Top-k extraits : score relatif + garde-fou anti hors-sujet.
+    def search(self, query: str, k: int = 5, min_rel_score: float = 0.15, max_per_doc: int = 3) -> list[Hit]:
+        """Top-k extraits : garde-fou anti hors-sujet puis tri par « preuve » de match.
 
-        Le garde-fou exige au moins 2 tokens de requête présents (1 seule pour une
-        requête de 1-2 tokens) — un ratio proportionnel strict rejetait les requêtes
-        en langage naturel dont la moitié des mots n'existe pas dans la doc.
+        Tri : (tokens d'origine ×2 + termes d'alias) décroissant, puis score BM25.
+        Un chunk qui ne matche que des alias isolés ne devance pas les mots-clés exacts.
         """
         base_tokens = base_query_tokens(query)
         tokens = query_tokens(query)
@@ -180,8 +187,7 @@ class RagIndex:
         if not rows:
             return []
         best = abs(float(rows[0]["score"])) or 1.0
-        hits: list[Hit] = []
-        per_doc: dict[str, int] = {}
+        candidates: list[tuple[int, float, Hit]] = []
         for row in rows:
             rel = abs(float(row["score"])) / best
             if rel < min_rel_score:
@@ -189,46 +195,64 @@ class RagIndex:
             haystack = normalize(
                 " ".join([row["title"] or "", row["section"] or "", row["keywords"] or "", row["content"] or ""])
             )
-            if has_enough_matches(base_tokens, haystack):
-                source = row["path"]
-                if per_doc.get(source, 0) >= max_per_doc:
-                    continue
-                per_doc[source] = per_doc.get(source, 0) + 1
-                hits.append(
+            if not has_enough_matches(base_tokens, haystack):
+                continue
+            orig, _covered, alias_terms = match_counts(base_tokens, haystack)
+            candidates.append(
+                (
+                    orig * 2 + alias_terms,
+                    rel,
                     Hit(
-                        source=source,
+                        source=row["path"],
                         title=row["title"] or "",
                         section=row["section"] or "",
                         score=round(rel, 3),
                         text=row["content"].strip(),
-                    )
+                    ),
                 )
-                if len(hits) >= k:
-                    break
+            )
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        hits: list[Hit] = []
+        per_doc: dict[str, int] = {}
+        for _evidence, _rel, hit in candidates:
+            if per_doc.get(hit.source, 0) >= max_per_doc:
+                continue
+            per_doc[hit.source] = per_doc.get(hit.source, 0) + 1
+            hits.append(hit)
+            if len(hits) >= k:
+                break
         return hits
 
 
-def count_matches(base_tokens: list[str], haystack: str) -> int:
-    """Nombre de tokens de requête (alias compris) réellement présents dans le texte."""
-    matched = 0
+def match_counts(base_tokens: list[str], haystack: str) -> tuple[int, int, int]:
+    """(tokens d'origine, tokens couverts, termes d'alias trouvés) dans le texte."""
+    orig = 0
+    covered = 0
+    alias_terms = 0
     for token in base_tokens:
-        group = [token, *ALIASES.get(token, [])]
-        for candidate in group:
-            if re.search(rf"(?<![0-9a-z_]){re.escape(candidate)}(?![0-9a-z_])", haystack):
-                matched += 1
-                break
-    return matched
+        if re.search(rf"(?<![0-9a-z_]){re.escape(token)}(?![0-9a-z_])", haystack):
+            orig += 1
+            covered += 1
+            continue
+        found = [
+            candidate
+            for candidate in ALIASES.get(token, [])
+            if re.search(rf"(?<![0-9a-z_]){re.escape(candidate)}(?![0-9a-z_])", haystack)
+        ]
+        if found:
+            covered += 1
+            alias_terms += len(found)
+    return orig, covered, alias_terms
 
 
 def has_enough_matches(base_tokens: list[str], haystack: str) -> bool:
-    """Garde-fou anti hors-sujet : ≥ 2 tokens présents, ou ≥ 1 s'il couvre ≥ ⅓ de la requête.
+    """Garde-fou anti hors-sujet : ≥ 2 tokens couverts, ou ≥ la moitié de la requête.
 
-    Les requêtes du style « décris-moi le spawn en détail » n'ont qu'un mot-clé réel
-    (le reste est du remplissage) ; à l'inverse, une requête dont presque tous les mots
-    sont absents du corpus (« licornes violetnes dansent… la lune ») ne doit rien
-    retourner sur le seul fait qu'un mot anodin y figure.
+    « décris-moi le spawn en détail » → 1 token sur 1 ✓ ; « peut-on se battre » →
+    couvert par les alias (tuer + arène) ✓ ; « licornes violetnes dansent… la lune » →
+    1 sur 4 ✗ (le mot anodin ne suffit pas).
     """
     if not base_tokens:
         return False
-    matched = count_matches(base_tokens, haystack)
-    return matched >= 2 or matched * 3 >= len(base_tokens)
+    _orig, covered, _alias_terms = match_counts(base_tokens, haystack)
+    return covered >= 1 and (covered >= 2 or covered * 2 >= len(base_tokens))

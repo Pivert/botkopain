@@ -22,6 +22,7 @@ from .sessions import Session, SessionStore
 from indexing.build_index import ensure_index
 
 log = logging.getLogger("botkopain-rag")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 MAX_BODY_BYTES = 16 * 1024
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_:%.\-]{1,80}$")
@@ -236,6 +237,9 @@ async def _handle_chat(
     started = time.time()
     # Une demande de détails élargit aussi la fenêtre de recherche et de contexte.
     hits = state.index.search(query, k=cfg.rag_k * (2 if detail else 1))
+    if not hits:
+        # Boucle de rétroaction : les questions sans extrait révèlent les trous du corpus.
+        log.warning("aucun extrait documentaire pour: %r (joueur=%s)", query, player_name)
     context_block = prompting.build_context_block(
         hits,
         player_name,
