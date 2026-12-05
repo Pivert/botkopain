@@ -91,9 +91,9 @@ qu'une requête absurde ne renvoie rien.
 | `LLM_BASE_URL` | `http://192.168.232.36:8000/v1` | endpoint OpenAI-compatible |
 | `LLM_MODEL` | `Qwen4-35B-A3B` | modèle servi |
 | `LLM_API_KEY` | — | **secret**, via `.env` local / Secret k8s `botkopain-rag-llm` |
-| `LLM_MAX_TOKENS` / `LLM_DETAIL_MAX_TOKENS` | 250 / 750 | budget de sortie |
+| `LLM_MAX_TOKENS` / `LLM_DETAIL_MAX_TOKENS` | 350 / 1000 | budget de sortie |
 | `LLM_THINKING` | `off` | `on` réactive le reasoning du modèle |
-| `RAG_K` | 5 | extraits max injectés (2 max par document) |
+| `RAG_K` | 8 | extraits max injectés (×2 si `detail`, 3 max par document) |
 | `BONES_URL` | vide | service des morts (`http://bones:5000` en prod) |
 | `CORPUS_DIR` | `/app/corpus/doc_fr` | corpus (PVC : `/data/corpus/doc_fr`) |
 | `INDEX_PATH` | `/app/index/rag.sqlite` | index FTS5 |
@@ -105,8 +105,8 @@ qu'une requête absurde ne renvoie rien.
 Manifestes dans `k8s/luanti/` du dépôt pivertIaC : `botkopain-rag-deployment.yaml`,
 `botkopain-rag.svc.yaml`, `botkopain-rag-netpol.yaml`, `botkopain-rag-data-pvc.yaml`
 (optionnel). Le mod pointe alors `botkopain_ai_url = http://botkopain-rag:5001`.
-L'image `docker.io/pivert/botkopain-rag:0.1.0` est à construire et pousser
-(`docker buildx build --build-context corpus=…/BotKopain_DocFR -t docker.io/pivert/botkopain-rag:0.1.0 --push .`).
+L'image `docker.io/pivert/botkopain-rag:0.1.1` est à construire et pousser
+(`docker buildx build --build-context corpus=…/BotKopain_DocFR -t docker.io/pivert/botkopain-rag:0.1.1 --push .`).
 
 ## Sécurité
 

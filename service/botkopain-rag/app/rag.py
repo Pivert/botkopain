@@ -12,14 +12,17 @@ SCHEMA_VERSION = 1
 # Mots-outils français retirés de la requête (liste explicite : "os" ou "tp" restent).
 STOPWORDS = {
     "a", "ai", "aie", "ai-je", "au", "aux", "avec", "c", "ce", "ces", "cet", "cette",
-    "comme", "comment", "d", "dans", "de", "des", "du", "elle", "elles", "en", "est",
-    "et", "eu", "il", "ils", "j", "je", "l", "la", "le", "les", "leur", "lui", "m",
-    "ma", "mais", "me", "mes", "moi", "mon", "n", "ne", "nos", "notre", "nous", "on",
-    "ou", "par", "pas", "peut", "peux", "peuvent", "plus", "pour", "pourquoi", "qu",
-    "que", "quel", "quelle", "quels", "qui", "quoi", "s", "sa", "sans", "se", "si",
-    "son", "sont", "sur", "t", "ta", "te", "tes", "toi", "ton", "tous", "tout", "toute",
-    "tu", "un", "une", "vos", "votre", "vous", "y", "à", "ça", "étais", "était",
-    "être", "suis", "sommes", "es", "avez", "ont", "faire", "fait", "fais",
+    "cela", "celle", "celles", "celui", "ceux", "ceci", "chaque", "comme", "comment",
+    "d", "dans", "de", "des", "depuis", "donc", "du", "elle", "elles", "en", "entre",
+    "est", "et", "eu", "il", "ils", "j", "je", "l", "la", "le", "les", "leur", "lui",
+    "m", "ma", "mais", "me", "mes", "moi", "mon", "n", "ne", "nos", "notre", "nous",
+    "on", "ou", "par", "pas", "peut", "peux", "peuvent", "plus", "plusieurs", "pour",
+    "pourquoi", "qu", "que", "quel", "quelle", "quelles", "quels", "qui", "quoi",
+    "s", "sa", "sans", "se", "si", "son", "sont", "sur", "t", "ta", "te", "tes",
+    "toi", "ton", "tous", "tout", "toute", "tu", "un", "une", "vers", "vos", "votre",
+    "vous", "y", "à", "ça", "étais", "ait", "été", "être", "suis", "sommes", "es",
+    "avez", "ont", "faire", "fait", "fais", "chez", "très", "autre", "autres",
+    "toujours", "encore", "même", "mêmes", "quand", "puis", "afin", "car",
 }
 
 # Alias métier : termes joueur → termes réellement présents dans la documentation.
@@ -65,6 +68,18 @@ ALIASES = {
     "rail": ["rails", "train"],
     "maison": ["house", "build"],
     "outil": ["tools", "outil"],
+    "argent": ["currency", "money", "economie"],
+    "monnaie": ["currency", "money"],
+    "economie": ["currency", "argent"],
+    "boutique": ["shop", "smartshop"],
+    "marchand": ["shop", "trade"],
+    "echange": ["exchange", "shop"],
+    "monstre": ["mobs", "monster"],
+    "monstres": ["mobs", "monster"],
+    "boss": ["bosses"],
+    "potion": ["potions", "alchemy"],
+    "fleur": ["flowers", "farming"],
+    "fleurs": ["flowers", "farming"],
 }
 
 _TOKEN_RE = re.compile(r"[0-9a-z_]+", re.UNICODE)
@@ -101,20 +116,6 @@ def base_query_tokens(query: str, max_tokens: int = 16) -> list[str]:
     return base[:max_tokens]
 
 
-def token_match_ratio(base_tokens: list[str], haystack: str) -> float:
-    """Part des tokens de requête (alias compris) réellement présents dans le texte."""
-    if not base_tokens:
-        return 0.0
-    matched = 0
-    for token in base_tokens:
-        group = [token, *ALIASES.get(token, [])]
-        for candidate in group:
-            if re.search(rf"(?<![0-9a-z_]){re.escape(candidate)}(?![0-9a-z_])", haystack):
-                matched += 1
-                break
-    return matched / len(base_tokens)
-
-
 def build_match_expression(tokens: list[str]) -> str:
     """Expression MATCH sûre : chaque token entre guillemets, combinés en OU."""
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)
@@ -146,11 +147,12 @@ class RagIndex:
     def close(self) -> None:
         self._db.close()
 
-    def search(self, query: str, k: int = 5, min_rel_score: float = 0.35) -> list[Hit]:
-        """Top-k extraits (2 max par document) : score relatif + recouvrement de tokens.
+    def search(self, query: str, k: int = 5, min_rel_score: float = 0.2, max_per_doc: int = 3) -> list[Hit]:
+        """Top-k extraits : score relatif + garde-fou anti hors-sujet.
 
-        Le recouvrement (≥ 50 % des tokens de requête présents) évite de servir du
-        hors-sujet sur une requête dont un seul terme anodin existe dans le corpus.
+        Le garde-fou exige au moins 2 tokens de requête présents (1 seule pour une
+        requête de 1-2 tokens) — un ratio proportionnel strict rejetait les requêtes
+        en langage naturel dont la moitié des mots n'existe pas dans la doc.
         """
         base_tokens = base_query_tokens(query)
         tokens = query_tokens(query)
@@ -167,13 +169,14 @@ class RagIndex:
             JOIN docs d ON d.id = c.doc_id
             WHERE chunks_fts MATCH ?
             ORDER BY score
-            LIMIT 50
+            LIMIT 80
             """,
             (match_expr,),
         ).fetchall()
         if not rows:
             return []
         best = abs(float(rows[0]["score"])) or 1.0
+        min_matched = 1 if len(base_tokens) <= 2 else 2
         hits: list[Hit] = []
         per_doc: dict[str, int] = {}
         for row in rows:
@@ -183,21 +186,32 @@ class RagIndex:
             haystack = normalize(
                 " ".join([row["title"] or "", row["section"] or "", row["keywords"] or "", row["content"] or ""])
             )
-            if token_match_ratio(base_tokens, haystack) < 0.5:
-                continue
-            source = row["path"]
-            if per_doc.get(source, 0) >= 2:
-                continue
-            per_doc[source] = per_doc.get(source, 0) + 1
-            hits.append(
-                Hit(
-                    source=source,
-                    title=row["title"] or "",
-                    section=row["section"] or "",
-                    score=round(rel, 3),
-                    text=row["content"].strip(),
+            if token_matches(base_tokens, haystack, min_matched=min_matched):
+                source = row["path"]
+                if per_doc.get(source, 0) >= max_per_doc:
+                    continue
+                per_doc[source] = per_doc.get(source, 0) + 1
+                hits.append(
+                    Hit(
+                        source=source,
+                        title=row["title"] or "",
+                        section=row["section"] or "",
+                        score=round(rel, 3),
+                        text=row["content"].strip(),
+                    )
                 )
-            )
-            if len(hits) >= k:
-                break
+                if len(hits) >= k:
+                    break
         return hits
+
+
+def token_matches(base_tokens: list[str], haystack: str, min_matched: int = 2) -> bool:
+    """Vrai si au moins `min_matched` tokens de requête (alias compris) sont présents."""
+    matched = 0
+    for token in base_tokens:
+        group = [token, *ALIASES.get(token, [])]
+        for candidate in group:
+            if re.search(rf"(?<![0-9a-z_]){re.escape(candidate)}(?![0-9a-z_])", haystack):
+                matched += 1
+                break
+    return matched >= min_matched

@@ -36,6 +36,13 @@ GOLDEN = [
     ("les commandes du serveur", "luanti-player-manual/server-commands.md"),
     ("armure et armors", "mods/3d_armor_README.md"),
     ("ascenseur celevator rail", "mods/celevator_francais.md"),
+    # Régression 2026-12-06 : requêtes en langage naturel retombées à 0 source
+    ("explique en détail comment faire progresser une mine TechAge TA3", "techage/manual_ta3_FR.md"),
+    ("comment gagner de l'argent et quelles sont les règles du serveur ?", "Un_Monde_Merveilleux/Reglement_FR.md"),
+    (
+        "comment gagner de l'argent et quelles sont les règles du serveur ?",
+        ("mods/currency_README.md", "mods/smartshop-guide.md", "mods/exchange-shop-guide.md"),
+    ),
 ]
 
 # Sources qui ne doivent JAMAIS répondre à la question.
@@ -65,12 +72,13 @@ class RetrievalQualityTests(unittest.TestCase):
 
     def test_golden_queries(self):
         for query, expected in GOLDEN:
+            alternatives = (expected,) if isinstance(expected, str) else tuple(expected)
             with self.subTest(query=query):
                 hits = self.index.search(query, k=5)
                 sources = [h.source for h in hits]
                 self.assertTrue(
-                    any(expected in s for s in sources),
-                    f"'{query}' : {expected} absent du top 5 → {sources}",
+                    any(alt in s for alt in alternatives for s in sources),
+                    f"'{query}' : {alternatives} absents du top 5 → {sources}",
                 )
 
     def test_forbidden_sources(self):

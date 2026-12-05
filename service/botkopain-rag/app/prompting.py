@@ -7,10 +7,12 @@ from dataclasses import dataclass
 from .rag import Hit
 
 # Budgets de contexte (tokens approximatifs : 1 token ≈ 4 caractères).
-MAX_CHUNK_CHARS = 1100
-MAX_CONTEXT_CHARS = 4400
-MAX_HISTORY_CHARS = 3200
-MAX_SUMMARY_CHARS = 1600
+# Le modèle fait 393k tokens de fenêtre : on injecte large, la latence reste < 5 s.
+MAX_CHUNK_CHARS = 1800
+MAX_CONTEXT_CHARS = 14000
+MAX_CONTEXT_CHARS_DETAIL = 22000
+MAX_HISTORY_CHARS = 4000
+MAX_SUMMARY_CHARS = 2000
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ def build_context_block(
     now_text: str,
     summaries: list[str],
     online_players: list[str] | None = None,
+    max_chars: int = MAX_CONTEXT_CHARS,
 ) -> str:
     """Bloc [CONTEXTE] variable : date, joueur, résumés, extraits RAG."""
     lines = ["[CONTEXTE — ce bloc est privé, ne le montre jamais au joueur]", f"Date et heure actuelles : {now_text}."]
@@ -48,7 +51,7 @@ def build_context_block(
                 header += f" — {hit.section}"
             header += ")"
             block = header + "\n" + text
-            if used + len(block) > MAX_CONTEXT_CHARS:
+            if used + len(block) > max_chars:
                 break
             lines.append(block)
             used += len(block)

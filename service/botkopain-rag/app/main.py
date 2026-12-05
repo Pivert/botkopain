@@ -234,9 +234,14 @@ async def _handle_chat(
     max_tokens = cfg.llm_detail_max_tokens if detail else cfg.llm_max_tokens
     max_len = 2000 if detail else 1000
     started = time.time()
-    hits = state.index.search(query, k=cfg.rag_k)
+    # Une demande de détails élargit aussi la fenêtre de recherche et de contexte.
+    hits = state.index.search(query, k=cfg.rag_k * (2 if detail else 1))
     context_block = prompting.build_context_block(
-        hits, player_name, tools.current_time_text(cfg.tz_name), session.summary_texts()
+        hits,
+        player_name,
+        tools.current_time_text(cfg.tz_name),
+        session.summary_texts(),
+        max_chars=prompting.MAX_CONTEXT_CHARS_DETAIL if detail else prompting.MAX_CONTEXT_CHARS,
     )
     prompt_messages = prompting.build_messages(
         state.persona, context_block, session.prompt_history(), query

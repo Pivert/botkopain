@@ -28,9 +28,14 @@ class PromptingTests(unittest.TestCase):
 
     def test_context_budget_capped(self):
         hits = [_hit(i) for i in range(20)]
-        hits = [Hit(source=h.source, title=h.title, section="", score=1.0, text="x" * 1500) for h in hits]
+        hits = [Hit(source=h.source, title=h.title, section="", score=1.0, text="x" * 2500) for h in hits]
         block = prompting.build_context_block(hits, "Pivert", "t", [])
-        self.assertLess(len(block), 7000)
+        self.assertLessEqual(len(block), prompting.MAX_CONTEXT_CHARS + 800)
+        block_detail = prompting.build_context_block(
+            hits, "Pivert", "t", [], max_chars=prompting.MAX_CONTEXT_CHARS_DETAIL
+        )
+        self.assertLessEqual(len(block_detail), prompting.MAX_CONTEXT_CHARS_DETAIL + 800)
+        self.assertGreater(len(block_detail), len(block))
 
     def test_messages_persona_first(self):
         persona = "PERSONA FIXE"
@@ -44,7 +49,11 @@ class PromptingTests(unittest.TestCase):
     def test_history_budget(self):
         history = [{"role": "user", "content": "y" * 2000} for _ in range(6)]
         msgs = prompting.build_messages("P", "CTX", history, "q")
-        self.assertLessEqual(len(msgs), 4)  # persona + ctx + dernier historique + question
+        history_kept = msgs[2:-1]
+        self.assertLessEqual(len(history_kept), 3)
+        self.assertLessEqual(
+            sum(len(m["content"]) for m in history_kept), prompting.MAX_HISTORY_CHARS + 2000
+        )
 
     def test_tool_followup_mentions_result(self):
         followup = prompting.build_tool_followup("search_death_coordinates", "Pivert: x=1,y=2")
