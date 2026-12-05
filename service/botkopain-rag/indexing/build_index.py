@@ -205,6 +205,7 @@ def build_index(corpus_dir: Path, db_path: Path, manifest_path: Path | None = No
             );
             """
         )
+        chunk_rows: list[tuple[int, str]] = []
         for doc in docs:
             cursor = db.execute(
                 "INSERT INTO docs(path, title, directory, keywords, priority) VALUES (?, ?, ?, ?, ?)",
@@ -220,8 +221,36 @@ def build_index(corpus_dir: Path, db_path: Path, manifest_path: Path | None = No
                     "INSERT INTO chunks_fts(rowid, content, keywords, title, path, section) VALUES (?, ?, ?, ?, ?, ?)",
                     (cursor.lastrowid, chunk["content"], doc.keywords, doc.title, doc.path, chunk["section"]),
                 )
+                chunk_rows.append((cursor.lastrowid, chunk["content"]))
         db.execute("INSERT INTO meta(key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
         db.execute("INSERT INTO meta(key, value) VALUES ('corpus_sha256', ?)", (fingerprint,))
+
+        # --- Vecteurs sémantiques (recherche hybride) : facultatif, jamais bloquant ---
+        embeddings_label = "none"
+        try:
+            from app.embed import Embedder
+
+            embedder = Embedder()
+            import sqlite_vec
+
+            db.enable_load_extension(True)
+            db.load_extension(sqlite_vec.loadable_path())
+            db.execute(
+                f"CREATE VIRTUAL TABLE chunk_vec USING vec0(embedding float[{embedder.dim}])"
+            )
+            texts = [text for _cid, text in chunk_rows]
+            for start in range(0, len(texts), 32):
+                batch = texts[start : start + 32]
+                for offset, vector in enumerate(embedder.embed_documents(batch)):
+                    rowid = chunk_rows[start + offset][0]
+                    db.execute(
+                        "INSERT INTO chunk_vec(rowid, embedding) VALUES (?, ?)",
+                        (rowid, sqlite_vec.serialize_float32(vector)),
+                    )
+            embeddings_label = f"{embedder.model_name}:{embedder.dim}"
+            db.execute("INSERT INTO meta(key, value) VALUES ('embeddings', ?)", (embeddings_label,))
+        except Exception as exc:  # noqa: BLE001 - lexical seul si FastEmbed indisponible
+            print(f"[build_index] embeddings indisponibles ({exc}) — index lexical seul", file=sys.stderr)
         db.commit()
     finally:
         db.close()
@@ -233,6 +262,7 @@ def build_index(corpus_dir: Path, db_path: Path, manifest_path: Path | None = No
         "files": file_count,
         "documents": len(docs),
         "chunks": chunk_total,
+        "embeddings": locals().get("embeddings_label", "none"),
         "build_seconds": round(time.time() - started, 3),
     }
     manifest_path = Path(manifest_path) if manifest_path else db_path.parent / "manifest.json"

@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from . import VERSION, formatting, messages, prompting, tools
 from .config import Config, load_config
+from .embed import try_create as try_create_embedder
 from .llm import LlmBusy, LlmClient, LlmError
 from .rag import RagIndex
 from .sessions import Session, SessionStore
@@ -40,6 +41,7 @@ class AppState:
     llm: LlmClient
     store: SessionStore
     manifest: dict
+    embedder: object | None = None
     started_at: float = field(default_factory=time.time)
     compacting: set[str] = field(default_factory=set)
 
@@ -100,6 +102,7 @@ async def lifespan(app: FastAPI):
         llm=LlmClient(cfg),
         store=SessionStore(cfg.session_ttl_minutes),
         manifest=manifest,
+        embedder=try_create_embedder(),
     )
     if index_error:
         state.manifest["error"] = index_error
@@ -235,8 +238,29 @@ async def _handle_chat(
     max_tokens = cfg.llm_detail_max_tokens if detail else cfg.llm_max_tokens
     max_len = 2000 if detail else 1000
     started = time.time()
-    # Une demande de détails élargit aussi la fenêtre de recherche et de contexte.
-    hits = state.index.search(query, k=cfg.rag_k * (2 if detail else 1))
+
+    # 1) Expansion de requête : résout la synonymie (« se battre » → pvp tuer arène…)
+    query_expanded = query
+    if cfg.query_expansion:
+        try:
+            expansion, _ = await state.llm.chat(prompting.build_expansion_messages(query), max_tokens=60)
+            query_expanded = prompting.merge_expansion(query, expansion)
+        except LlmError as exc:
+            log.info("expansion indisponible, requête brute (%s)", exc)
+
+    # 2) Recherche élargie (BM25 + vecteurs) dans un pool de candidats
+    final_k = cfg.rag_k * (2 if detail else 1)
+    pool = state.index.search(query_expanded, k=max(final_k * 3, 24), embedder=state.embedder)
+
+    # 3) Ré-ordonnancement par le modèle sur les titres/amorces, puis coupe au budget
+    if cfg.rerank and len(pool) > final_k:
+        try:
+            verdict, _ = await state.llm.chat(prompting.build_rerank_messages(query, pool), max_tokens=40)
+            pool = prompting.apply_rerank(prompting.parse_rerank(verdict, len(pool)), pool)
+        except LlmError as exc:
+            log.info("rerank indisponible, ordre BM25 conservé (%s)", exc)
+    hits = pool[:final_k]
+
     if not hits:
         # Boucle de rétroaction : les questions sans extrait révèlent les trous du corpus.
         log.warning("aucun extrait documentaire pour: %r (joueur=%s)", query, player_name)

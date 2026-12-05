@@ -61,5 +61,28 @@ class PromptingTests(unittest.TestCase):
         self.assertIn("x=1,y=2", followup)
 
 
+class ExpansionTests(unittest.TestCase):
+    def test_merge_expansion(self):
+        merged = prompting.merge_expansion("peut-on se battre ?", "pvp combat tuer arène règles")
+        self.assertIn("peut-on se battre ?", merged)
+        self.assertIn("pvp combat", merged)
+
+    def test_merge_expansion_empty(self):
+        self.assertEqual(prompting.merge_expansion("q", "  \n "), "q")
+
+
+class RerankTests(unittest.TestCase):
+    def test_parse_rerank(self):
+        self.assertEqual(prompting.parse_rerank("3,1,7", 10), [2, 0, 6])
+        self.assertEqual(prompting.parse_rerank("2 2 99 1", 3), [1, 0])
+        self.assertIsNone(prompting.parse_rerank("aucun numéro ici", 5))
+        self.assertIsNone(prompting.parse_rerank("", 5))
+
+    def test_apply_rerank(self):
+        hits = [f"h{i}" for i in range(5)]
+        self.assertEqual(prompting.apply_rerank([2, 0], hits), ["h2", "h0", "h1", "h3", "h4"])
+        self.assertEqual(prompting.apply_rerank(None, hits), hits)
+
+
 if __name__ == "__main__":
     unittest.main()

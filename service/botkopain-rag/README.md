@@ -4,8 +4,12 @@ Remplacement du service cloud EdenAI AskYoDa (supprimé, HTTP 410) pour le bot
 BotKopain du serveur Luanti « Un Monde Merveilleux ». Service **conteneurisé et
 dédié** : il peut être redémarré sans jamais toucher à luanti.
 
-- **RAG** : SQLite **FTS5** (BM25 intégré, `unicode61 remove_diacritics 2`),
-  alias métier français, pas d'embedding ni de base externe.
+- **RAG** : **hybride** — SQLite **FTS5** (BM25, `unicode61 remove_diacritics 2`) fusionné
+  en RRF avec une recherche **vectorielle** (FastEmbed/ONNX in-conteneur,
+  `paraphrase-multilingual-MiniLM-L12-v2`, table `sqlite-vec`), alias métier français,
+  bonus `PRIORITY` en départage, fenêtre de voisins sur chaque extrait.
+  Pipeline par question : **expansion de requête** (le LLM produit les synonymes) →
+  recherche élarge → **rerank par LLM** sur titres/amorces → réponse.
 - **LLM** : llama.cpp OpenAI-compatible (`LLM_BASE_URL`, par défaut
   `http://192.168.232.36:8000/v1`, modèle `Qwen4-35B-A3B`, thinking désactivé).
 - **Persona** : `prompts/persona.md` (unique source de vérité, hors mod Lua).
@@ -94,6 +98,10 @@ qu'une requête absurde ne renvoie rien.
 | `LLM_MAX_TOKENS` / `LLM_DETAIL_MAX_TOKENS` | 350 / 1000 | budget de sortie |
 | `LLM_THINKING` | `off` | `on` réactive le reasoning du modèle |
 | `RAG_K` | 8 | extraits max injectés (×2 si `detail`, 3 max par document) |
+| `QUERY_EXPANSION` | `on` | expansion de requête par le LLM (synonymes) |
+| `RERANK` | `on` | ré-ordonnancement des candidats par le LLM |
+| `EMBEDDINGS` | `auto` | `off` = BM25 seul ; `auto` = hybride si le modèle est présent |
+| `EMBED_MODEL` | `paraphrase-multilingual-MiniLM-L12-v2` | modèle FastEmbed (téléchargé au build) |
 | `BONES_URL` | vide | service des morts (`http://bones:5000` en prod) |
 | `CORPUS_DIR` | `/app/corpus/doc_fr` | corpus (PVC : `/data/corpus/doc_fr`) |
 | `INDEX_PATH` | `/app/index/rag.sqlite` | index FTS5 |
@@ -105,8 +113,8 @@ qu'une requête absurde ne renvoie rien.
 Manifestes dans `k8s/luanti/` du dépôt pivertIaC : `botkopain-rag-deployment.yaml`,
 `botkopain-rag.svc.yaml`, `botkopain-rag-netpol.yaml`, `botkopain-rag-data-pvc.yaml`
 (optionnel). Le mod pointe alors `botkopain_ai_url = http://botkopain-rag:5001`.
-L'image `docker.io/pivert/botkopain-rag:0.1.2` est à construire et pousser
-(`docker buildx build --build-context corpus=…/BotKopain_DocFR -t docker.io/pivert/botkopain-rag:0.1.2 --push .`).
+L'image `docker.io/pivert/botkopain-rag:0.1.4` est à construire et pousser
+(`docker buildx build --build-context corpus=…/BotKopain_DocFR -t docker.io/pivert/botkopain-rag:0.1.4 --push .`).
 
 ## Sécurité
 
@@ -116,3 +124,11 @@ L'image `docker.io/pivert/botkopain-rag:0.1.2` est à construire et pousser
   requêtes FTS5 échappées (une saisie joueur n'est jamais une expression MATCH).
 - Les livres de joueurs du corpus sont des données non fiables : ils ne peuvent
   pas modifier la persona ni les règles système.
+- Modèle d'embedding embarqué dans l'image (aucun téléchargement en production,
+  aucune dépendance réseau à l'exécution).
+
+## Rétroaction corpus
+
+Chaque question qui ne remonte **aucun extrait** est journalisée
+(`WARNING aucun extrait documentaire pour: …`) : ce sont les trous du corpus à
+compléter dans `BotKopain_DocFR` (et les livres de joueurs à réintégrer).

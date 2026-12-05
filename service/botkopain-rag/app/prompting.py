@@ -101,3 +101,65 @@ def build_compaction_messages(conversation_text: str) -> list[dict]:
     )
     user = "Voici la conversation à résumer :\n" + conversation_text
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+# ---------------------------------------------------------------------------
+# Expansion de requête (synonymie) et ré-ordonnancement des candidats
+# ---------------------------------------------------------------------------
+
+_EXPANSION_SYSTEM = (
+    "Tu indexes la documentation française d'un serveur de jeu Luanti (mods, recettes, "
+    "règles). Pour la question donnée, produis 6 à 10 mots-clés de recherche : noms de "
+    "mods, objets, actions et synonymes (ex. « se battre » → pvp combat tuer arène). "
+    "UNIQUEMENT les mots-clés, séparés par des espaces, sans phrase ni ponctuation."
+)
+
+
+def build_expansion_messages(query: str) -> list[dict]:
+    return [
+        {"role": "system", "content": _EXPANSION_SYSTEM},
+        {"role": "user", "content": query[:500]},
+    ]
+
+
+def merge_expansion(query: str, expansion_text: str) -> str:
+    """Question enrichie par les mots-clés (les mots de la question sont conservés)."""
+    keywords = " ".join((expansion_text or "").replace("\n", " ").split())
+    if not keywords:
+        return query
+    return query + "\n" + keywords[:300]
+
+
+def build_rerank_messages(query: str, hits) -> list[dict]:
+    """Demande au modèle les numéros d'extraits utiles (prompt court : titres + amorces)."""
+    lines = []
+    for i, hit in enumerate(hits, start=1):
+        excerpt = " ".join(hit.text.split())[:120]
+        lines.append(f"{i}. ({hit.source} — {hit.section or hit.title}) {excerpt}")
+    system = (
+        "Voici des extraits de documentation. Donne les NUMÉROS de ceux qui répondent à "
+        "la question, du plus pertinent au moins pertinent, 6 maximum, sous la forme "
+        "exclusivement numérique : 3,1,7. Aucun mot, aucun commentaire."
+    )
+    user = "Question : " + query[:500] + "\n\nExtraits :\n" + "\n".join(lines)
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def parse_rerank(text: str, count: int, limit: int = 6) -> list[int] | None:
+    """Indices 0-based valides ordonnés ; None si le format est illisible."""
+    import re
+
+    numbers = [int(n) for n in re.findall(r"\d+", text or "")]
+    order = [n - 1 for n in numbers if 1 <= n <= count]
+    seen: set[int] = set()
+    order = [i for i in order if not (i in seen or seen.add(i))]
+    return order[:limit] if order else None
+
+
+def apply_rerank(order: list[int] | None, hits: list) -> list:
+    """Réordonne selon le modèle ; les extraits non cités suivent dans l'ordre initial."""
+    if not order:
+        return hits
+    ranked = [hits[i] for i in order if i < len(hits)]
+    rest = [h for i, h in enumerate(hits) if i not in set(order)]
+    return ranked + rest

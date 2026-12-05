@@ -53,6 +53,8 @@ class Config:
     rebuild_index: str  # auto | always | never
     persona_path: Path
     tz_name: str
+    query_expansion: bool
+    rerank: bool
 
 
 def load_config() -> Config:
@@ -77,4 +79,6 @@ def load_config() -> Config:
         rebuild_index=_env_str("REBUILD_INDEX", "auto"),
         persona_path=Path(_env_str("PERSONA_PATH", str(PROJECT_ROOT / "prompts" / "persona.md"))),
         tz_name=_env_str("TZ_NAME", "Europe/Paris"),
+        query_expansion=os.environ.get("QUERY_EXPANSION", "on").strip().lower() in ("on", "true", "1"),
+        rerank=os.environ.get("RERANK", "on").strip().lower() in ("on", "true", "1"),
     )

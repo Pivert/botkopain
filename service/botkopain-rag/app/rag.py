@@ -143,12 +143,16 @@ class Hit:
 
 
 class RagIndex:
-    """Index FTS5 en lecture seule."""
+    """Index FTS5 en lecture seule (+ table de vecteurs si elle existe)."""
+
+    VEC_TABLE = "chunk_vec"
+    EMBED_MAX_DISTANCE = 0.5  # distance cosinus au-delà : hors sujet supposé
 
     def __init__(self, db_path: str):
         self.db_path = str(db_path)
         self._db = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        self._has_vectors = self._count_table(self.VEC_TABLE) is not None
         self.chunk_count = self._count("chunks")
         self.doc_count = self._count("docs")
 
@@ -156,14 +160,30 @@ class RagIndex:
         row = self._db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
         return int(row["n"])
 
+    def _count_table(self, table: str) -> int | None:
+        try:
+            row = self._db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()
+            return int(row["n"])
+        except sqlite3.Error:
+            return None
+
     def close(self) -> None:
         self._db.close()
 
-    def search(self, query: str, k: int = 5, min_rel_score: float = 0.15, max_per_doc: int = 3) -> list[Hit]:
-        """Top-k extraits : garde-fou anti hors-sujet puis tri par « preuve » de match.
+    def search(
+        self,
+        query: str,
+        k: int = 5,
+        min_rel_score: float = 0.15,
+        max_per_doc: int = 3,
+        embedder=None,
+        window: bool = True,
+    ) -> list[Hit]:
+        """Top-k extraits : BM25 (+ vecteurs si disponibles) filtrés puis triés par preuve.
 
-        Tri : (tokens d'origine ×2 + termes d'alias) décroissant, puis score BM25.
-        Un chunk qui ne matche que des alias isolés ne devance pas les mots-clés exacts.
+        Tri : (tokens d'origine ×2 + termes d'alias + bonus PRIORITY) décroissant, puis
+        score BM25 ; les candidats sémantiques (vecteurs) sont fusionnés en RRF. Chaque
+        extrait retenu est « fenêtré » avec un aperçu de ses voisins directs.
         """
         base_tokens = base_query_tokens(query)
         tokens = query_tokens(query)
@@ -172,8 +192,9 @@ class RagIndex:
         match_expr = build_match_expression(tokens)
         rows = self._db.execute(
             """
-            SELECT c.id AS id, d.path AS path, d.title AS title, c.section AS section,
-                   d.keywords AS keywords, c.content AS content,
+            SELECT c.id AS id, c.doc_id AS doc_id, c.idx AS idx,
+                   d.path AS path, d.title AS title, c.section AS section,
+                   d.keywords AS keywords, d.priority AS priority, c.content AS content,
                    bm25(chunks_fts, 1.0, 3.0, 2.0, 1.5, 2.5) AS score
             FROM chunks_fts
             JOIN chunks c ON c.id = chunks_fts.rowid
@@ -184,10 +205,10 @@ class RagIndex:
             """,
             (match_expr,),
         ).fetchall()
-        if not rows:
-            return []
-        best = abs(float(rows[0]["score"])) or 1.0
-        candidates: list[tuple[int, float, Hit]] = []
+        best = abs(float(rows[0]["score"])) or 1.0 if rows else 1.0
+
+        # --- Candidats lexicaux : garde-fou anti hors-sujet puis score de preuve ---
+        candidates: dict[int, dict] = {}
         for row in rows:
             rel = abs(float(row["score"])) / best
             if rel < min_rel_score:
@@ -198,30 +219,146 @@ class RagIndex:
             if not has_enough_matches(base_tokens, haystack):
                 continue
             orig, _covered, alias_terms = match_counts(base_tokens, haystack)
-            candidates.append(
-                (
-                    orig * 2 + alias_terms,
-                    rel,
-                    Hit(
-                        source=row["path"],
-                        title=row["title"] or "",
-                        section=row["section"] or "",
-                        score=round(rel, 3),
-                        text=row["content"].strip(),
-                    ),
-                )
-            )
-        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+            priority = int(row["priority"] or 0)
+            candidates[row["id"]] = {
+                "id": row["id"],
+                "doc_id": row["doc_id"],
+                "idx": row["idx"],
+                "hit": Hit(
+                    source=row["path"],
+                    title=row["title"] or "",
+                    section=row["section"] or "",
+                    score=round(rel, 3),
+                    text=row["content"].strip(),
+                ),
+                "evidence": orig * 2 + alias_terms,
+                # PRIORITY (métadonnée du corpus) : simple départage d'égalité, jamais additif
+                "rel": rel + 0.02 * min(priority, 5),
+                "rank": 0,
+            }
+        ordered = sorted(candidates.values(), key=lambda c: (c["evidence"], c["rel"]), reverse=True)
+        for rank, cand in enumerate(ordered):
+            cand["rank"] = rank
+
+        # --- Candidats sémantiques (paraphrases) fusionnés en RRF ---
+        for rank, cand in enumerate(self._vector_candidates(query, embedder)):
+            existing = candidates.get(cand["id"])
+            if existing is None:
+                cand["rank"] = rank
+                candidates[cand["id"]] = cand
+            else:
+                existing["rank"] = min(existing["rank"], rank)
+
+        if not candidates:
+            return []
+        rrf = sorted(
+            candidates.values(),
+            key=lambda c: (1.0 / (60 + c["rank"]), c["evidence"], c["rel"]),
+            reverse=True,
+        )
+
         hits: list[Hit] = []
         per_doc: dict[str, int] = {}
-        for _evidence, _rel, hit in candidates:
-            if per_doc.get(hit.source, 0) >= max_per_doc:
+        picked: list[dict] = []
+        for cand in rrf:
+            source = cand["hit"].source
+            if per_doc.get(source, 0) >= max_per_doc:
                 continue
-            per_doc[hit.source] = per_doc.get(hit.source, 0) + 1
-            hits.append(hit)
-            if len(hits) >= k:
+            per_doc[source] = per_doc.get(source, 0) + 1
+            picked.append(cand)
+            if len(picked) >= k:
                 break
+
+        for cand in picked:
+            text = cand["hit"].text
+            if window:
+                text = self._windowed_text(cand["doc_id"], cand["idx"], text)
+            hits.append(
+                Hit(
+                    source=cand["hit"].source,
+                    title=cand["hit"].title,
+                    section=cand["hit"].section,
+                    score=cand["hit"].score,
+                    text=text,
+                )
+            )
         return hits
+
+    def _vector_candidates(self, query: str, embedder) -> list[dict]:
+        """Meilleurs voisins sémantiques (distance cosinus bornée) ; [] si indisponible."""
+        if embedder is None or not self._has_vectors:
+            return []
+        try:
+            vector = embedder.embed_query(query)
+            rows = self._db.execute(
+                f"SELECT rowid, vec_distance_cosine(embedding, ?) AS distance "
+                f"FROM {self.VEC_TABLE} WHERE embedding MATCH ? AND k = 25",
+                (self._serialize_vector(vector), self._serialize_vector(vector)),
+            ).fetchall()
+        except Exception:  # noqa: BLE001 - repli lexical si l'extension/comportement diffère
+            return []
+        out: list[dict] = []
+        for row in rows:
+            distance = float(row["distance"])
+            if distance > self.EMBED_MAX_DISTANCE:
+                continue
+            detail = self._db.execute(
+                """
+                SELECT c.id AS id, c.doc_id AS doc_id, c.idx AS idx, d.path AS path,
+                       d.title AS title, c.section AS section, d.priority AS priority,
+                       c.content AS content
+                FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE c.id = ?
+                """,
+                (row["rowid"],),
+            ).fetchone()
+            if detail is None:
+                continue
+            priority = int(detail["priority"] or 0)
+            out.append(
+                {
+                    "id": detail["id"],
+                    "doc_id": detail["doc_id"],
+                    "idx": detail["idx"],
+                    "hit": Hit(
+                        source=detail["path"],
+                        title=detail["title"] or "",
+                        section=detail["section"] or "",
+                        score=round(1.0 - distance, 3),
+                        text=detail["content"].strip(),
+                    ),
+                    "evidence": 2,  # un voisin sémantique vaut ~1 token d'origine
+                    "rel": 1.0 - distance + 0.02 * min(priority, 5),
+                    "rank": 0,
+                }
+            )
+        return out
+
+    @staticmethod
+    def _serialize_vector(vector: list[float]):
+        try:
+            import sqlite_vec
+
+            return sqlite_vec.serialize_float32(vector)
+        except Exception:  # noqa: BLE001
+            import json
+
+            return json.dumps(vector)
+
+    def _windowed_text(self, doc_id: int, idx: int, text: str) -> str:
+        """Ajoute un aperçu des extraits voisins (le sens est souvent à côté)."""
+        neighbors = self._db.execute(
+            "SELECT idx, content FROM chunks WHERE doc_id = ? AND idx IN (?, ?) ORDER BY idx",
+            (doc_id, idx - 1, idx + 1),
+        ).fetchall()
+        before = ""
+        after = ""
+        for row in neighbors:
+            snippet = " ".join(row["content"].split())[:240]
+            if row["idx"] < idx:
+                before = "(…) " + snippet + " "
+            elif row["idx"] > idx:
+                after = " (…) " + snippet
+        return (before + text + after).strip()
 
 
 def match_counts(base_tokens: list[str], haystack: str) -> tuple[int, int, int]:
