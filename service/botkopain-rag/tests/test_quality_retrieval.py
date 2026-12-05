@@ -43,6 +43,9 @@ GOLDEN = [
         "comment gagner de l'argent et quelles sont les règles du serveur ?",
         ("mods/currency_README.md", "mods/smartshop-guide.md", "mods/exchange-shop-guide.md"),
     ),
+    # Régression 2026-12-06 (rapport utilisateur) : « Décris-moi le spawn en détail. »
+    ("Décris-moi le spawn en détail.", "Un_Monde_Merveilleux/spawn.md"),
+    ("décris-moi le spawn en détail.", "Un_Monde_Merveilleux/spawn.md"),
 ]
 
 # Sources qui ne doivent JAMAIS répondre à la question.

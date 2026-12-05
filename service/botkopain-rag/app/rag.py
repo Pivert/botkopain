@@ -23,6 +23,10 @@ STOPWORDS = {
     "vous", "y", "à", "ça", "étais", "ait", "été", "être", "suis", "sommes", "es",
     "avez", "ont", "faire", "fait", "fais", "chez", "très", "autre", "autres",
     "toujours", "encore", "même", "mêmes", "quand", "puis", "afin", "car",
+    # Verbes d'instruction / remplissage au chat (« décris-moi … en détail »)
+    "decris", "decrit", "decrire", "detail", "details", "description", "explique",
+    "expliquer", "plait", "raconte", "raconter", "resume", "dis", "dire", "donne",
+    "donner", "montre", "montrer", "veux", "voudrais", "merci", "bonne", "bon",
 }
 
 # Alias métier : termes joueur → termes réellement présents dans la documentation.
@@ -176,7 +180,6 @@ class RagIndex:
         if not rows:
             return []
         best = abs(float(rows[0]["score"])) or 1.0
-        min_matched = 1 if len(base_tokens) <= 2 else 2
         hits: list[Hit] = []
         per_doc: dict[str, int] = {}
         for row in rows:
@@ -186,7 +189,7 @@ class RagIndex:
             haystack = normalize(
                 " ".join([row["title"] or "", row["section"] or "", row["keywords"] or "", row["content"] or ""])
             )
-            if token_matches(base_tokens, haystack, min_matched=min_matched):
+            if has_enough_matches(base_tokens, haystack):
                 source = row["path"]
                 if per_doc.get(source, 0) >= max_per_doc:
                     continue
@@ -205,8 +208,8 @@ class RagIndex:
         return hits
 
 
-def token_matches(base_tokens: list[str], haystack: str, min_matched: int = 2) -> bool:
-    """Vrai si au moins `min_matched` tokens de requête (alias compris) sont présents."""
+def count_matches(base_tokens: list[str], haystack: str) -> int:
+    """Nombre de tokens de requête (alias compris) réellement présents dans le texte."""
     matched = 0
     for token in base_tokens:
         group = [token, *ALIASES.get(token, [])]
@@ -214,4 +217,18 @@ def token_matches(base_tokens: list[str], haystack: str, min_matched: int = 2) -
             if re.search(rf"(?<![0-9a-z_]){re.escape(candidate)}(?![0-9a-z_])", haystack):
                 matched += 1
                 break
-    return matched >= min_matched
+    return matched
+
+
+def has_enough_matches(base_tokens: list[str], haystack: str) -> bool:
+    """Garde-fou anti hors-sujet : ≥ 2 tokens présents, ou ≥ 1 s'il couvre ≥ ⅓ de la requête.
+
+    Les requêtes du style « décris-moi le spawn en détail » n'ont qu'un mot-clé réel
+    (le reste est du remplissage) ; à l'inverse, une requête dont presque tous les mots
+    sont absents du corpus (« licornes violetnes dansent… la lune ») ne doit rien
+    retourner sur le seul fait qu'un mot anodin y figure.
+    """
+    if not base_tokens:
+        return False
+    matched = count_matches(base_tokens, haystack)
+    return matched >= 2 or matched * 3 >= len(base_tokens)
