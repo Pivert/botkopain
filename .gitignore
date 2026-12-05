@@ -43,3 +43,9 @@ luac.out
 
 # Temporary files
 tmp/
+
+# Service IA botkopain-rag
+service/botkopain-rag/.env
+service/botkopain-rag/index/
+__pycache__/
+*.pyc

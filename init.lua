@@ -1,12 +1,12 @@
 -- mods/botkopain/init.lua
--- BotKopain - Direct EdenAI integration without Python gateway
+-- BotKopain - service IA local botkopain-rag (RAG + LLM), remplace EdenAI/AskYoDa
 
 local bot_name = "BotKopain"
 local bot_entity = nil
 local processed_messages = {}
 
--- Load EdenAI module
-botkopain_edenai = dofile(minetest.get_modpath("botkopain") .. "/edenai.lua")  -- Rendre global pour les tests
+-- Chargement du client du service IA
+botkopain_ai = dofile(minetest.get_modpath("botkopain") .. "/ai_client.lua")  -- Rendre global pour les tests
 
 -- Request HTTP API for BotKopain mod
 local http_api = minetest.request_http_api()
@@ -109,16 +109,7 @@ local function respond_to_mention(player_name, message)
     end
 
     -- Traiter comme une question normale
-    local player_info = get_connected_players()
-
-    local set_callback = botkopain_edenai.get_chat_response(
-        player_name,
-        clean_message,
-        player_info.players,
-        tools
-    )
-
-    set_callback(function(reply)
+    botkopain_ai.ask(player_name, clean_message, nil, function(reply)
         minetest.chat_send_all("<"..bot_name.."> "..reply)
     end)
 end
@@ -284,8 +275,8 @@ if not http_api then
     minetest.log("error", "[BotKopain] Assurez-vous que la ligne est dans la section [general] du minetest.conf")
 else
     minetest.log("action", "[BotKopain] API HTTP disponible")
-    -- Passer l'API HTTP au module edenai
-    botkopain_edenai.set_http_api(http_api)
+    -- Passer l'API HTTP au client IA
+    botkopain_ai.set_http_api(http_api)
 
     -- Scripts de test supprimés - garder uniquement le mod fonctionnel
 
@@ -326,13 +317,13 @@ local function get_player_info(player_name)
     }
 end
 
--- No local prompt needed - EdenAI handles prompts remotely
+-- Pas de prompt local : la persona vit dans le service IA (service/botkopain-rag/prompts/persona.md)
 
 -- Vérifier la configuration au démarrage
 -- initialize_botkopain() -- Function not defined, removing call
 
--- Process message with EdenAI
-local function process_edenai_request(player_name, message, is_public)
+-- Traitement d'une demande au service IA
+local function process_ai_request(player_name, message, is_public)
     minetest.log("action", "[BotKopain] Traitement demandé pour " .. player_name .. ", http_api: " .. (http_api and "disponible" or "INDISPONIBLE"))
 
     if not http_api then
@@ -357,7 +348,7 @@ local function process_edenai_request(player_name, message, is_public)
 
     -- Handle special case: only !public command without text
     if clean_message == "" and publish_count > 0 then
-        -- Just republish the last conversations without contacting EdenAI
+        -- Just republish the last conversations sans appeler le service IA
         if not is_public then
             publish_private_chat(player_name, publish_count)
         else
@@ -366,30 +357,10 @@ local function process_edenai_request(player_name, message, is_public)
         return
     end
 
-    -- Get player info
-    local player_info = get_player_info(player_name)
-    if not player_info then
-        local error_msg = "Impossible d'obtenir les informations du joueur"
-        if is_public then
-            minetest.chat_send_all("<"..bot_name.."> " .. error_msg)
-        else
-            minetest.chat_send_player(player_name, "# "..bot_name.." " .. error_msg)
-        end
-        return
-    end
+    -- Get response from the AI service with proper callback handling
+    debug_log("Demande de réponse IA pour " .. player_name .. ": \"" .. clean_message .. "\"")
 
-    -- Get response from EdenAI with proper callback handling
-    debug_log("Demande de réponse EdenAI pour " .. player_name .. ": \"" .. clean_message .. "\"")
-
-    local set_callback = botkopain_edenai.get_chat_response(
-        player_name,
-        clean_message,
-        player_info.players,
-        tools
-    )
-
-    -- Set the callback to handle the response when it arrives
-    set_callback(function(reply)
+    botkopain_ai.ask(player_name, clean_message, nil, function(reply)
         debug_log("Réponse reçue pour " .. player_name .. ": \"" .. reply:sub(1, 100) .. "...\"")
 
         if is_public then
@@ -536,7 +507,7 @@ minetest.register_on_chat_message(function(name, message)
     if real_player_count == 1 then
         -- Mode PRIVÉ : historique personnel du joueur
         minetest.log("action", "[BotKopain] Single player mode - using private history for " .. name)
-        process_edenai_request(name, message, false)
+        process_ai_request(name, message, false)
     else
         -- Mode PUBLIC : historique partagé de la session
         minetest.log("action", "[BotKopain] Multiple players - using public history")
@@ -562,19 +533,19 @@ minetest.register_chatcommand("bk", {
         local public_cmd = param:match("^!public(%d*)$")
         if public_cmd then
             local publish_count = tonumber(public_cmd:match("%d+") or "1") or 1
-            -- Publier directement sans passer par EdenAI
+            -- Publier directement sans passer par le service IA
             publish_private_chat(name, publish_count)
             return true, "Conversations partagées avec succès"
         end
 
-        process_edenai_request(name, param, false)
+        process_ai_request(name, param, false)
         return true
     end,
 })
 
--- Commande /bkstatus pour vérifier la configuration EdenAI
+-- Commande /bkstatus pour vérifier la configuration du service IA
 minetest.register_chatcommand("bkstatus", {
-    description = "Affiche les joueurs connectés et teste la connexion EdenAI",
+    description = "Affiche les joueurs connectés et l'état du service IA",
     func = function(name)
         local players = minetest.get_connected_players()
         local player_list = {}
@@ -589,23 +560,12 @@ minetest.register_chatcommand("bkstatus", {
         -- Diagnostic détaillé de la configuration
         minetest.chat_send_player(name, "=== DIAGNOSTIC BotKopain ===")
 
-        -- Check EdenAI configuration
-        local api_key = minetest.settings:get("botkopain_edenai_api_key") or ""
-        local project_id = minetest.settings:get("botkopain_edenai_project_id") or ""
-
-        if api_key ~= "" and project_id ~= "" then
-            minetest.chat_send_player(name, "✅ Configuration EdenAI: OK")
-            minetest.chat_send_player(name, "📁 Projet: " .. project_id)
-        else
-            minetest.chat_send_player(name, "❌ Configuration EdenAI manquante")
-            if api_key == "" then
-                minetest.chat_send_player(name, "➡️  Ajoutez: botkopain_edenai_api_key = votre_cle_api")
+        -- État du service IA (RAG + LLM)
+        botkopain_ai.fetch_status(function(lines)
+            for line in lines:gmatch("[^\n]+") do
+                minetest.chat_send_player(name, line)
             end
-            if project_id == "" then
-                minetest.chat_send_player(name, "➡️  Ajoutez: botkopain_edenai_project_id = votre_project_id")
-            end
-            minetest.chat_send_player(name, "💡 Obtenez vos clés sur: https://app.edenai.run")
-        end
+        end)
 
         -- Diagnostic HTTP API
         minetest.chat_send_player(name, "=== API HTTP ===")
@@ -644,8 +604,10 @@ minetest.register_chatcommand("bkclear", {
             return false, "Vous n'avez pas la permission d'effacer l'historique d'un autre joueur"
         end
 
-        -- Clear history
-        botkopain_edenai.clear_conversation_history(target_player)
+        -- Clear history (côté service IA)
+        botkopain_ai.clear_session(target_player, function()
+            minetest.log("action", "[BotKopain] Session effacée pour " .. target_player)
+        end)
 
         if target_player == name then
             return true, "Votre historique de conversation a été effacé"
@@ -663,12 +625,12 @@ minetest.register_chatcommand("bkdebug", {
     privs = {server = true},
     func = function(name, param)
         if param == "on" then
-            botkopain_edenai.set_debug_mode(true)
+            botkopain_ai.set_debug_mode(true)
             minetest.chat_send_player(name, "✅ Mode debug BotKopain ACTIVÉ")
             minetest.chat_send_player(name, "📋 Les logs détaillés apparaîtront dans les logs serveur")
             return true
         elseif param == "off" then
-            botkopain_edenai.set_debug_mode(false)
+            botkopain_ai.set_debug_mode(false)
             minetest.chat_send_player(name, "✅ Mode debug BotKopain DÉSACTIVÉ")
             return true
         else
@@ -796,20 +758,10 @@ minetest.register_chatcommand("bktestextract", {
 -- Commande de test pour les développeurs (optionnelle)
 minetest.register_chatcommand("bktest", {
     params = "",
-    description = "Tester la connexion EdenAI (développement uniquement)",
+    description = "Tester le service IA (développement uniquement)",
     privs = {server = true},
     func = function(name)
-        -- Vérifier la configuration
-        local api_key = minetest.settings:get("botkopain_edenai_api_key") or ""
-        local project_id = minetest.settings:get("botkopain_edenai_project_id") or ""
-
-        if api_key == "" or project_id == "" then
-            minetest.chat_send_player(name, "❌ Configuration EdenAI incomplète")
-            minetest.chat_send_player(name, "Utilisez /bkstatus pour vérifier")
-            return true
-        end
-
-        minetest.chat_send_player(name, "✅ Configuration EdenAI OK")
+        minetest.chat_send_player(name, "✅ Service IA: " .. botkopain_ai.get_service_url())
         minetest.chat_send_player(name, "🧪 Test de connexion en cours...")
 
         -- Test simple avec un message court
@@ -817,9 +769,9 @@ minetest.register_chatcommand("bktest", {
         minetest.chat_send_player(name, "📤 Envoi: \"" .. test_message .. "\"")
 
         -- Lancer le test
-        process_edenai_request(name, test_message, false)
+        process_ai_request(name, test_message, false)
 
-        return true, "Test lancé - la réponse devrait arriver dans 1-3 secondes (debug: " .. (debug_mode and "ON" or "OFF") .. ")"
+        return true, "Test lancé - la réponse devrait arriver dans quelques secondes (debug: " .. (debug_mode and "ON" or "OFF") .. ")"
     end,
 })
 
@@ -845,7 +797,7 @@ for _, test_file in ipairs(test_files) do
     end
 end
 
-minetest.log("action", "[BotKopain] Module chargé avec connexion directe EdenAI")
+minetest.log("action", "[BotKopain] Module chargé avec service IA local (botkopain-rag)")
 
 -- Load greeting tracker from persistent storage
 load_greeting_tracker()
@@ -1100,11 +1052,8 @@ minetest.register_chatcommand("deaths_time", {
 minetest.register_on_leaveplayer(function(player)
     local name = player:get_player_name()
     if name ~= bot_name then
-        -- Compact player history on disconnect
-        minetest.log("action", "[BotKopain] Compacting history for player " .. name)
-        if botkopain_edenai and botkopain_edenai.compact_player_history then
-            botkopain_edenai.compact_player_history(name)
-        end
+        -- Les historiques vivent côté service IA (TTL ~45 min) : rien à compacter ici.
+        minetest.log("action", "[BotKopain] Déconnexion de " .. name .. " (historique conservé jusqu'au TTL du service)")
 
         -- Quand un joueur part, vérifier s'il faut changer de mode
         minetest.after(1, function()  -- Attendre 1 seconde pour la mise à jour
@@ -1119,11 +1068,7 @@ minetest.register_on_leaveplayer(function(player)
             if count == 1 then
                 minetest.log("action", "[BotKopain] Transition vers mode privé (1 joueur restant)")
             elseif count == 0 then
-                minetest.log("action", "[BotKopain] Plus aucun joueur - compacting public history")
-                -- Compact public history when all players disconnect
-                if botkopain_edenai and botkopain_edenai.compact_public_history then
-                    botkopain_edenai.compact_public_history()
-                end
+                minetest.log("action", "[BotKopain] Plus aucun joueur - historiques laissés au TTL du service")
             else
                 minetest.log("action", "[BotKopain] Mode public maintenu (" .. count .. " joueurs)")
             end
@@ -1154,16 +1099,7 @@ local function respond_to_mention(player_name, message)
     end
 
     -- Traiter comme une question normale
-    local player_info = get_connected_players()
-
-    local set_callback = botkopain_edenai.get_chat_response(
-        player_name,
-        clean_message,
-        player_info.players,
-        tools
-    )
-
-    set_callback(function(reply)
+    botkopain_ai.ask(player_name, clean_message, nil, function(reply)
         minetest.chat_send_all("<"..bot_name.."> "..reply)
     end)
 end

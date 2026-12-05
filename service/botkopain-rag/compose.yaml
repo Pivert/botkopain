@@ -1,0 +1,41 @@
+# botkopain-rag en conteneur dédié : redémarrable sans impacter luanti.
+#
+# Build : le corpus doc_fr/ vient du contexte supplémentaire "corpus" (dépôt
+# BotKopain_DocFR). Par défaut la version embarquée dans l'image suffit ; le PVC
+# CephFS (voir ../../../../k8s/luanti/botkopain-rag-data-pvc.yaml côté prod) n'est
+# nécessaire que pour rafraîchir la doc sans reconstruire l'image.
+#
+# Usage : cp .env.example .env  (mettre LLM_API_KEY) puis docker compose up -d --build
+
+services:
+  botkopain-rag:
+    image: botkopain-rag:local
+    build:
+      context: .
+      additional_contexts:
+        corpus: ${BOTKOPAIN_CORPUS:-/home/pivert/LocalDocuments/BotKopain_DocFR}
+    ports:
+      - "127.0.0.1:5001:5001"
+    environment:
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://192.168.232.36:8000/v1}
+      LLM_MODEL: ${LLM_MODEL:-Qwen4-35B-A3B}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      BONES_URL: ${BONES_URL:-}
+      SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-45}
+      TZ: Europe/Paris
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "10001:10001"
+    # Option "corpus frais sans rebuild d'image" : décommenter et déposer
+    # BotKopain_DocFR/doc_fr dans le volume nommé ci-dessous.
+    # volumes:
+    #   - botkopain-corpus:/data/corpus:ro
+    # environment:
+    #   CORPUS_DIR: /data/corpus/doc_fr
+    #   INDEX_PATH: /tmp/rag.sqlite
+    #   REBUILD_INDEX: always
+
+# volumes:
+#   botkopain-corpus:

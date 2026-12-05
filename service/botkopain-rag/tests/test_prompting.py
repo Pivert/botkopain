@@ -1,0 +1,56 @@
+"""Tests d'assemblage du prompt : persona stable, budgets, suite d'outils."""
+
+import unittest
+
+from app import prompting
+from app.rag import Hit
+
+
+def _hit(i: int) -> Hit:
+    return Hit(source=f"doc{i}.md", title=f"doc{i}", section="Sec", score=0.5, text="contenu " + str(i))
+
+
+class PromptingTests(unittest.TestCase):
+    def test_context_block_contains_essentials(self):
+        block = prompting.build_context_block(
+            [_hit(1)], "Pivert", "lundi 1 janvier 2026, 10:00 (Europe/Paris)", ["[Conversations précédentes: x]"]
+        )
+        self.assertIn("Joueur qui te parle : Pivert.", block)
+        self.assertIn("Date et heure actuelles", block)
+        self.assertIn("[1] (doc1.md — Sec)", block)
+        self.assertIn("[Conversations précédentes: x]", block)
+        self.assertTrue(block.startswith("[CONTEXTE"))
+        self.assertTrue(block.endswith("[/CONTEXTE]"))
+
+    def test_context_block_miss(self):
+        block = prompting.build_context_block([], "Pivert", "maintenant", [])
+        self.assertIn("Aucun extrait documentaire pertinent", block)
+
+    def test_context_budget_capped(self):
+        hits = [_hit(i) for i in range(20)]
+        hits = [Hit(source=h.source, title=h.title, section="", score=1.0, text="x" * 1500) for h in hits]
+        block = prompting.build_context_block(hits, "Pivert", "t", [])
+        self.assertLess(len(block), 7000)
+
+    def test_messages_persona_first(self):
+        persona = "PERSONA FIXE"
+        msgs = prompting.build_messages(
+            persona, "CTX", [{"role": "user", "content": "salut"}, {"role": "assistant", "content": "yo"}], "question"
+        )
+        self.assertEqual(msgs[0], {"role": "system", "content": persona})
+        self.assertEqual(msgs[-1], {"role": "user", "content": "question"})
+        self.assertEqual([m["role"] for m in msgs], ["system", "system", "user", "assistant", "user"])
+
+    def test_history_budget(self):
+        history = [{"role": "user", "content": "y" * 2000} for _ in range(6)]
+        msgs = prompting.build_messages("P", "CTX", history, "q")
+        self.assertLessEqual(len(msgs), 4)  # persona + ctx + dernier historique + question
+
+    def test_tool_followup_mentions_result(self):
+        followup = prompting.build_tool_followup("search_death_coordinates", "Pivert: x=1,y=2")
+        self.assertIn("search_death_coordinates", followup)
+        self.assertIn("x=1,y=2", followup)
+
+
+if __name__ == "__main__":
+    unittest.main()

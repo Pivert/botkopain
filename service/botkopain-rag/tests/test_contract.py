@@ -1,0 +1,87 @@
+"""Tests de contrat HTTP contre une instance en fonctionnement (skippés sinon).
+
+Lancer le service puis : BOTKOPAIN_RAG_URL=http://127.0.0.1:5001 python -m unittest tests.test_contract -v
+"""
+
+import json
+import os
+import unittest
+import urllib.error
+import urllib.request
+import uuid
+
+BASE_URL = os.environ.get("BOTKOPAIN_RAG_URL", "http://127.0.0.1:5001").rstrip("/")
+
+
+def _reachable() -> bool:
+    try:
+        with urllib.request.urlopen(BASE_URL + "/livez", timeout=2) as response:
+            return response.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _call(path: str, payload: dict | None = None, timeout: float = 90.0):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        BASE_URL + path,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST" if payload is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:  # codes 4xx/5xx : on les retourne tels quels
+        return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
+
+
+class ContractTests(unittest.TestCase):
+    def setUp(self):
+        if not _reachable():
+            self.skipTest(f"service injoignable sur {BASE_URL}")
+
+    def test_livez_readyz(self):
+        self.assertEqual(_call("/livez")[0], 200)
+        status, body = _call("/readyz")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ready")
+
+    def test_status_shape(self):
+        status, body = _call("/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["service"], "botkopain-rag")
+        self.assertIn("corpus", body)
+        self.assertIn("chunks", body["corpus"])
+        self.assertIn("reachable", body["llm"])
+
+    def test_chat_round_trip(self):
+        status, body = _call(
+            "/v1/chat",
+            {
+                "request_id": str(uuid.uuid4()),
+                "session_id": "test-suite:contract",
+                "player_name": "Pivert",
+                "query": "comment faire spawn ?",
+                "detail": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+        self.assertTrue(body["result"])
+        self.assertNotIn("\n", body["result"])
+        self.assertIn(body["meta"]["retrieval"], ("hit", "miss"))
+        self.assertFalse(body["session_reset"])
+
+    def test_chat_validation(self):
+        status, _ = _call("/v1/chat", {"session_id": "x", "player_name": "Pivert"})
+        self.assertEqual(status, 400)
+
+    def test_session_reset(self):
+        status, body = _call("/v1/session/reset", {"session_id": "test-suite:contract"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

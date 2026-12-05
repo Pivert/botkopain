@@ -3,7 +3,7 @@
 local tools = {}
 
 -- Configuration for Bones search service (Kubernetes deployment)
-local BONES_SERVICE_URL = "http://bones:5000"
+local BONES_SERVICE_URL = (minetest.settings:get("botkopain_bones_service_url") or "http://bones:5000"):gsub("/+$", "")
 
 -- HTTP API object (will be set during initialization)
 local http_api = nil
