@@ -83,6 +83,22 @@ Parlez simplement dans le chat - BotKopain répond automatiquement si vous êtes
 - Si l'information manque : « Je n'ai pas cette information. » — jamais d'invention de blocs ou de recettes
 - Recherche des os via le service Bones (appel d'outil piloté par le LLM)
 
+### Outils et évolution
+- **Outil Loki (`bkadmin`)** : requêtes LogQL structurées vers le gateway Loki
+  (`loki-gateway.loki.svc.cluster.local:80`, tenant `monitoring`) via l'outil `search_loki`.
+  Réservé au privilège `bkadmin`, avec des limites de requête (nombre de lignes borné) et
+  **redaction des adresses IP** dans les résultats renvoyés au chat.
+- **Areas à la demande** : demandez en langage naturel via `bk: …` (« bk: crée-moi une area ici »).
+  Le bot appelle les actions `create_area` / `request_remove_area`, exécutées par le mod Lua
+  (`areas_tools.lua`). Règles : la suppression est réservée au propriétaire de l'area et se fait
+  **en deux temps** (demande puis confirmation `oui <code>`), volume max **17³** par area,
+  **3 areas** par joueur, cooldown **30 s** entre deux actions.
+- **Mémoire des traits positifs** : le service extrait en fond des traits positifs par joueur pour
+  personnaliser les réponses. Purge possible à tout moment via l'endpoint `/v1/profile/purge`.
+- **Snapshot joueurs / anti-usurpation** : la liste des joueurs en ligne et leurs coordonnées est
+  injectée dans chaque prompt, avec marquage **SPEAKER** (locuteur réel) et **OTHER** (autres
+  joueurs) — le bot ne se laisse pas usurquer par un joueur qui parlerait au nom d'un autre.
+
 ## 🚨 Dépannage
 
 1. **« API HTTP non disponible »** : `secure.http_mods = botkopain` dans `minetest.conf`, redémarrage complet de Luanti.

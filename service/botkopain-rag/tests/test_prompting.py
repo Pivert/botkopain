@@ -64,6 +64,79 @@ class ToolFollowupTests(unittest.TestCase):
         self.assertIn("x=1,y=2", followup["content"])
 
 
+class ActionFollowupTests(unittest.TestCase):
+    def test_action_followup_never_announces_success(self):
+        action = {"id": "123e4567-e89b-42d3-a456-426614174000", "type": "create_area"}
+        followup = prompting.build_action_followup("create_area", action)
+        content = followup["content"]
+        self.assertEqual(followup["role"], "user")
+        self.assertIn("le service ne l'exécute PAS", content)
+        self.assertIn("Le résultat sera annoncé par le jeu", content)
+        self.assertIn("n'annonce jamais une réussite ni un échec", content)
+        # Le uuid du champ actions est cité pour traçabilité, jamais les champs interdits.
+        self.assertIn(action["id"], content)
+        for forbidden in ("requester", "owner", "pos1", "pos2", "recursive"):
+            self.assertNotIn(forbidden, content)
+
+    def test_invalid_action_followup(self):
+        followup = prompting.build_action_followup("request_remove_area", None)
+        self.assertIn("Arguments invalides", followup["content"])
+        self.assertIn("n'est PAS transmise au jeu", followup["content"])
+
+
+class PresenceEnvelopeTests(unittest.TestCase):
+    def _presence(self, is_bkadmin=False):
+        from app import players
+
+        auth = {"name": "Kitty", "position": [1, 2, 3], "is_bkadmin": is_bkadmin}
+        snap = {
+            "at": "2026-12-06T11:00:00+01:00",
+            "players": [
+                {"name": "Kitty", "position": [1, 2, 3], "role": "SPEAKER"},
+                {"name": "Pivert", "position": [4, 5, 6], "role": "OTHER"},
+            ],
+        }
+        return players.parse_presence(auth, snap, "Kitty")
+
+    def test_players_block_in_envelope(self):
+        turn = prompting.build_turn_messages(
+            "Kitty", "t", [], "où suis-je ?", presence=self._presence()
+        )
+        content = turn[0]["content"]
+        self.assertIn("[JOUEURS_EN_LIGNE]", content)
+        self.assertIn("- SPEAKER Kitty — position (1, 2, 3)", content)
+        self.assertIn("- OTHER Pivert — position (4, 5, 6)", content)
+        self.assertIn("Demandeur authentifié (authenticated_speaker, fourni par Luanti) : Kitty", content)
+        self.assertIn("administrateur : non", content)
+        self.assertIn("administrateur : oui", prompting.build_turn_messages(
+            "Kitty", "t", [], "q", presence=self._presence(True)
+        )[0]["content"])
+        # Le bloc précède la question (append-only, figé dans le tour produit).
+        self.assertLess(content.index("[JOUEURS_EN_LIGNE]"), content.index("[QUESTION_DU_JOUEUR]"))
+
+    def test_profile_block_in_envelope(self):
+        items = [f"Préfère le matériau {i} pour construire" for i in range(7)]
+        turn = prompting.build_turn_messages(
+            "Kitty", "t", [], "q", presence=self._presence(), profile_items=items
+        )
+        content = turn[0]["content"]
+        self.assertIn("[PROFIL_DU_JOUEUR_POSITIF]", content)
+        self.assertEqual(content.count("- Préfère le matériau"), 5)  # max 5 éléments
+        self.assertIn("[/PROFIL_DU_JOUEUR_POSITIF]", content)
+
+    def test_no_profile_block_when_empty(self):
+        turn = prompting.build_turn_messages(
+            "Kitty", "t", [], "q", presence=self._presence(), profile_items=[]
+        )
+        self.assertNotIn("[PROFIL_DU_JOUEUR_POSITIF]", turn[0]["content"])
+
+    def test_legacy_envelope_without_presence(self):
+        turn = prompting.build_turn_messages("Pivert", "t", [], "q")
+        content = turn[0]["content"]
+        self.assertNotIn("[JOUEURS_EN_LIGNE]", content)
+        self.assertNotIn("[PROFIL_DU_JOUEUR_POSITIF]", content)
+
+
 class CompactionTests(unittest.TestCase):
     def test_compaction_messages_merge_old_summary(self):
         msgs = prompting.build_compaction_messages("ancien résumé", "joueur: salut\nbot: bonjour")

@@ -32,6 +32,12 @@ else
     tools = dofile(minetest.get_modpath("botkopain") .. "/tools_http.lua")
 end
 
+-- Outils areas : actions DÉTERMINISTES create_area / request_remove_area et
+-- protocole de confirmation "oui <code>" / "non" — jamais délégués au service IA.
+-- (déclaré AVANT respond_to_mention / process_ai_request / on_chat_message :
+--  en Lua, un local n'existe pas avant sa déclaration)
+local areas_tools = dofile(minetest.get_modpath("botkopain") .. "/areas_tools.lua")
+
 -- Mode debug
 local debug_mode = false
 
@@ -133,8 +139,22 @@ local function respond_to_mention(player_name, message)
     local ok, err = pcall(function()
         local player_info = get_connected_players()
         local is_public = player_info.count > 1
-        botkopain_ai.ask(player_name, clean_message, nil, function(reply)
-            minetest.chat_send_all("<"..bot_name.."> "..reply)
+        botkopain_ai.ask(player_name, clean_message, nil, function(reply, action)
+            -- 1) Résultat autoritatif du Lua (areas_tools) : publié AVANT le texte
+            --    LLM — il ne doit jamais être devancé par ce dernier.
+            if action then
+                local ok_act, result_msg = pcall(areas_tools.execute_action, player_name, action)
+                if ok_act and result_msg then
+                    minetest.chat_send_all("<"..bot_name.."> "..tostring(result_msg))
+                else
+                    minetest.log("error", "[BotKopain] Erreur interne (protégée) : " .. tostring(result_msg))
+                    minetest.chat_send_all("<"..bot_name.."> Je n'ai pas pu exécuter l'action demandée.")
+                end
+            end
+            -- 2) Texte LLM (vide si le tour ne portait qu'une action)
+            if reply and reply ~= "" then
+                minetest.chat_send_all("<"..bot_name.."> "..reply)
+            end
         end, {
             is_public = is_public,
             room_messages = is_public and drain_room_messages() or nil
@@ -390,30 +410,63 @@ local function process_ai_request(player_name, message, is_public)
     end
 
     -- Get response from the AI service with proper callback handling
+    -- Garde anti-crash : une erreur Lua ici ne doit jamais tuer le serveur.
     debug_log("Demande de réponse IA pour " .. player_name .. ": \"" .. clean_message .. "\"")
 
-    botkopain_ai.ask(player_name, clean_message, nil, function(reply)
-        debug_log("Réponse reçue pour " .. player_name .. ": \"" .. reply:sub(1, 100) .. "...\"")
+    local ok_ask, err_ask = pcall(function()
+        botkopain_ai.ask(player_name, clean_message, nil, function(reply, action)
+            debug_log("Réponse reçue pour " .. player_name .. ": \"" .. tostring(reply):sub(1, 100) .. "...\"")
 
-        if is_public then
-            -- Mode PUBLIC : historique partagé de la session
-            add_to_history("public", player_name, clean_message, reply)
-        -- S'assurer qu'il n'y a aucun retour à la ligne dans la réponse
-        reply = reply:gsub("[\n\r]", " ")
-        reply = reply:gsub("  +", " ")
-        reply = reply:trim()
-        minetest.chat_send_all("<"..bot_name.."> "..reply)
-            minetest.log("action", "[BotKopain] Added to PUBLIC history: " .. player_name)
-        else
-            -- Mode PRIVÉ : historique personnel du joueur
-            add_to_history("private", player_name, clean_message, reply)
-            minetest.chat_send_player(player_name, "<"..bot_name.."> "..reply)
-            if publish_count > 0 then
-                publish_private_chat(player_name, publish_count)
+            -- 1) Résultat autoritatif du Lua (areas_tools) : publié AVANT le texte
+            --    LLM — il ne doit jamais être devancé par ce dernier.
+            if action then
+                local ok_act, result_msg = pcall(areas_tools.execute_action, player_name, action)
+                if ok_act and result_msg then
+                    if is_public then
+                        minetest.chat_send_all("<"..bot_name.."> " .. tostring(result_msg))
+                    else
+                        minetest.chat_send_player(player_name, "<"..bot_name.."> " .. tostring(result_msg))
+                    end
+                else
+                    minetest.log("error", "[BotKopain] Erreur interne (protégée) : " .. tostring(result_msg))
+                end
             end
-            minetest.log("action", "[BotKopain] Added to PRIVATE history for " .. player_name)
-        end
+
+            -- 2) Texte LLM (vide si le tour ne portait qu'une action)
+            reply = tostring(reply or "")
+            if is_public then
+                -- Mode PUBLIC : historique partagé de la session
+                add_to_history("public", player_name, clean_message, reply)
+                if reply ~= "" then
+                    -- S'assurer qu'il n'y a aucun retour à la ligne dans la réponse
+                    reply = reply:gsub("[\n\r]", " ")
+                    reply = reply:gsub("  +", " ")
+                    reply = reply:trim()
+                    minetest.chat_send_all("<"..bot_name.."> "..reply)
+                end
+                minetest.log("action", "[BotKopain] Added to PUBLIC history: " .. player_name)
+            else
+                -- Mode PRIVÉ : historique personnel du joueur
+                add_to_history("private", player_name, clean_message, reply)
+                if reply ~= "" then
+                    minetest.chat_send_player(player_name, "<"..bot_name.."> "..reply)
+                end
+                if publish_count > 0 then
+                    publish_private_chat(player_name, publish_count)
+                end
+                minetest.log("action", "[BotKopain] Added to PRIVATE history for " .. player_name)
+            end
+        end)
     end)
+    if not ok_ask then
+        minetest.log("error", "[BotKopain] Erreur interne (protégée) : " .. tostring(err_ask))
+        local fallback = "<"..bot_name.."> Je suis momentanément indisponible, réessaie dans un instant."
+        if is_public then
+            minetest.chat_send_all(fallback)
+        else
+            minetest.chat_send_player(player_name, fallback)
+        end
+    end
 end
 
 -- Enregistrement des privilèges
@@ -452,6 +505,21 @@ end)
 
 -- Gestion du chat public
 minetest.register_on_chat_message(function(name, message)
+    -- Interception DÉTERMINISTE (sans LLM) du protocole de confirmation areas :
+    -- « oui <code> » et « non » ne doivent JAMAIS atteindre le service IA.
+    -- Placée AVANT tout le reste (y compris le check http_api) : une
+    -- confirmation reste traitable même si le service est hors ligne.
+    local ok_int, handled, int_msg = pcall(areas_tools.intercept_confirmation, name, message)
+    if ok_int and handled then
+        if int_msg and int_msg ~= "" then
+            minetest.chat_send_player(name, "# "..bot_name.." "..int_msg)
+        end
+        return  -- message consommé par le protocole : pas de service IA, pas de tampon salon
+    end
+    if not ok_int then
+        minetest.log("error", "[BotKopain] Erreur interne (protégée) : " .. tostring(handled))
+    end
+
     if not http_api then return end
     if processed_messages[message] or name == bot_name then return end
 
@@ -560,6 +628,17 @@ minetest.register_chatcommand("bk", {
     func = function(name, param)
         if not param or param == "" then
             return false, "Message vide. Usage: /bk <message> ou /bk !public pour partager la dernière conversation"
+        end
+
+        -- Interception DÉTERMINISTE (sans LLM) du protocole de confirmation areas :
+        -- « oui <code> » et « non » ne doivent JAMAIS atteindre le service IA,
+        -- même via /bk.
+        local ok_int, handled, int_msg = pcall(areas_tools.intercept_confirmation, name, param)
+        if ok_int and handled then
+            return true, int_msg
+        end
+        if not ok_int then
+            minetest.log("error", "[BotKopain] Erreur interne (protégée) : " .. tostring(handled))
         end
 
         -- Vérifier si c'est juste une commande !public sans texte
@@ -1154,30 +1233,3 @@ minetest.register_on_leaveplayer(function(player)
     end
 end)
 
--- Détection si le bot est mentionné dans un message
-local function is_bot_mentioned(message)
-    local lower_msg = message:lower()
-    return lower_msg:match("bk:") or
-           lower_msg:match("botkopain:") or
-           lower_msg:match("kopain:")
-end
-
--- Répondre quand le bot est mentionné
-local function respond_to_mention(player_name, message)
-    -- Extraire le message après la mention
-    local clean_message = message:gsub("[Bb][Kk]:%s*", "")
-    clean_message = clean_message:gsub("[Bb]ot[Kk]opain:%s*", "")
-    clean_message = clean_message:gsub("[Kk]opain:%s*", "")
-    clean_message = clean_message:trim()
-
-    if clean_message == "" then
-        -- Pas de message après la mention
-        minetest.chat_send_all("<"..bot_name.."> Oui ? Je suis là ! 😊")
-        return
-    end
-
-    -- Traiter comme une question normale
-    botkopain_ai.ask(player_name, clean_message, nil, function(reply)
-        minetest.chat_send_all("<"..bot_name.."> "..reply)
-    end)
-end

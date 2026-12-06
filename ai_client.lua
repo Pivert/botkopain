@@ -1,7 +1,13 @@
 -- ai_client.lua - Client HTTP du service IA BotKopain (botkopain-rag : RAG + LLM)
 -- Remplace l'ancienne intégration EdenAI (AskYoDa supprimé, cf. debug.txt : HTTP 410).
--- Contrat : POST /v1/chat {request_id, session_id, player_name, query, detail}
---          -> {request_id, result, status, session_reset, meta}
+-- Contrat : POST /v1/chat {request_id, session_id, player_name, query, detail,
+--                         authenticated_speaker, online_players_snapshot}
+--          -> {request_id, result, status, session_reset, meta, actions}
+--
+-- Le Lua est l'UNIQUE autorité : authenticated_speaker vient du callback Luanti
+-- (jamais du texte), la position est relue ici (math.floor de get_pos()), et
+-- is_bkadmin vient du privilège RÉEL bkadmin. `actions` (max 1 par réponse) est
+-- renvoyée au callback pour exécution DÉTERMINISTE dans areas_tools.lua.
 
 local ai = {}
 
@@ -94,13 +100,100 @@ local function to_single_line(text)
     return (text:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- Appel principal : interroge le service IA et rappelle callback(reply_text)
+-- ---------------------------------------------------------------------------
+-- Contexte joueur du contrat /v1/chat — construit CÔTE LUA, seule autorité :
+-- le demandeur est le joueur fourni par le callback Luanti (jamais le texte),
+-- la position est math.floor(get_pos()) relue à l'envoi, et is_bkadmin vient
+-- du privilège réel bkadmin (jamais inféré côté service).
+-- ---------------------------------------------------------------------------
+
+local function build_position(pos)
+    return {
+        math.floor(pos.x),
+        math.floor(pos.y),
+        math.floor(pos.z)
+    }
+end
+
+local function build_authenticated_speaker(player_name)
+    local player = minetest.get_player_by_name(player_name)
+    local position = {0, 0, 0}
+    if player then
+        local pos = player:get_pos()
+        if pos and pos.x and pos.y and pos.z then
+            position = build_position(pos)
+        end
+    end
+    local ok_priv, has_priv = pcall(minetest.check_player_privs, player_name, {bkadmin = true})
+    local is_bkadmin = (ok_priv and has_priv) and true or false
+    return {
+        name = player_name,
+        position = position,
+        is_bkadmin = is_bkadmin
+    }
+end
+
+local function build_online_players_snapshot(speaker_name)
+    local players = {}
+    for _, player in ipairs(minetest.get_connected_players()) do
+        local pname = player:get_player_name()
+        local position = {0, 0, 0}
+        local pos = player:get_pos()
+        if pos and pos.x and pos.y and pos.z then
+            position = build_position(pos)
+        end
+        table.insert(players, {
+            name = pname,
+            position = position,
+            role = (pname == speaker_name) and "SPEAKER" or "OTHER"
+        })
+    end
+    return {
+        at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
+        players = players
+    }
+end
+
+-- Une seule action au maximum par réponse (contrat) : au-delà, la première est
+-- conservée, l'excédent est ignoré + journalisé. Une action mal formée est
+-- écartée (jamais exécutée sur la seule foi du service).
+local function extract_single_action(actions)
+    if actions == nil then
+        return nil
+    end
+    if type(actions) ~= "table" then
+        minetest.log("warning", "[BotKopain] 'actions' invalide dans la réponse du service IA")
+        return nil
+    end
+    if #actions > 1 then
+        minetest.log("warning", "[BotKopain] " .. #actions ..
+            " actions reçues (max 1 autorisé) - seule la première sera exécutée")
+    end
+    local action = actions[1]
+    if action == nil then
+        return nil
+    end
+    if type(action) ~= "table" or type(action.id) ~= "string" or action.id == ""
+            or type(action.type) ~= "string" then
+        minetest.log("warning", "[BotKopain] Action invalide écartée dans la réponse du service IA")
+        return nil
+    end
+    return action
+end
+
+-- Appel principal : interroge le service IA et rappelle callback(reply_text, action)
+-- où action (facultative, max 1 par réponse) est à exécuter DÉTERMINISTEMENT via
+-- areas_tools AVANT de publier reply_text (le résultat Lua ne doit jamais être
+-- devancé par le texte LLM).
 -- opts.is_public = true  → fil de salon partagé (monde:public)
 -- opts.room_messages     → ambiance du salon observée depuis la dernière réponse
 function ai.ask(player_name, message, detail, callback, opts)
     if not http_api then
         minetest.log("error", "[BotKopain] API HTTP non disponible - ajoutez 'secure.http_mods = botkopain' dans minetest.conf")
-        callback("Erreur: API HTTP non disponible")
+        local ok_call, err = pcall(callback, "Erreur: API HTTP non disponible")
+        if not ok_call then
+            minetest.log("error", "[BotKopain] Error calling callback: " .. tostring(err))
+        end
         return
     end
 
@@ -109,12 +202,28 @@ function ai.ask(player_name, message, detail, callback, opts)
         detail = ai.wants_detail(message)
     end
 
+    -- Contexte joueur : construit ici (seule autorité), protégé par pcall
+    local ok_ctx, speaker, snapshot = pcall(function()
+        return build_authenticated_speaker(player_name),
+               build_online_players_snapshot(player_name)
+    end)
+    if not ok_ctx then
+        minetest.log("error", "[BotKopain] Contexte joueur indisponible: " .. tostring(speaker))
+        local ok_call, err = pcall(callback, FALLBACK_MSG)
+        if not ok_call then
+            minetest.log("error", "[BotKopain] Error calling callback: " .. tostring(err))
+        end
+        return
+    end
+
     local payload = {
         request_id = tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999)),
         session_id = ai.get_session_id(player_name, opts.is_public),
         player_name = player_name,
         query = (message or ""):sub(1, 500),
-        detail = detail and true or false
+        detail = detail and true or false,
+        authenticated_speaker = speaker,
+        online_players_snapshot = snapshot
     }
     if opts.room_messages and #opts.room_messages > 0 then
         payload.room_messages = opts.room_messages
@@ -133,12 +242,21 @@ function ai.ask(player_name, message, detail, callback, opts)
         timeout = REQUEST_TIMEOUT
     }, function(result)
         local reply = FALLBACK_MSG
+        local action = nil
 
         if result and result.succeeded and result.code == 200 and result.data then
             local ok, response = pcall(minetest.parse_json, result.data)
-            if ok and type(response) == "table" and response.result and response.result ~= "" then
-                reply = tostring(response.result)
-                debug_log("Réponse service IA (status=" .. tostring(response.status) .. ")")
+            if ok and type(response) == "table" then
+                action = extract_single_action(response.actions)
+                if type(response.result) == "string" and response.result ~= "" then
+                    reply = tostring(response.result)
+                    debug_log("Réponse service IA (status=" .. tostring(response.status) .. ")")
+                elseif action then
+                    -- Tour « action seule » : seul le résultat Lua sera publié
+                    reply = ""
+                else
+                    minetest.log("warning", "[BotKopain] Réponse invalide du service IA")
+                end
             else
                 minetest.log("warning", "[BotKopain] Réponse invalide du service IA")
             end
@@ -148,7 +266,7 @@ function ai.ask(player_name, message, detail, callback, opts)
         end
 
         reply = to_single_line(reply)
-        local ok_call, err = pcall(callback, reply)
+        local ok_call, err = pcall(callback, reply, action)
         if not ok_call then
             minetest.log("error", "[BotKopain] Error calling callback: " .. tostring(err))
         end

@@ -66,6 +66,13 @@ class Config:
     sessions_db: Path
     llm_main_slot: int | None
     llm_aux_slot: int | None
+    loki_url: str
+    loki_tenant: str
+    loki_timeout_s: float
+    loki_max_lines: int
+    loki_max_chars: int
+    loki_rate_limit: int
+    loki_rate_window_s: int
 
 
 def load_config() -> Config:
@@ -96,4 +103,13 @@ def load_config() -> Config:
         tz_name=_env_str("TZ_NAME", "Europe/Paris"),
         query_expansion=os.environ.get("QUERY_EXPANSION", "on").strip().lower() in ("on", "true", "1"),
         rerank=os.environ.get("RERANK", "on").strip().lower() in ("on", "true", "1"),
+        # Outil search_loki : endpoint interne du gateway Loki, tenant en X-Scope-OrgID.
+        loki_url=_env_str("LOKI_URL", "http://loki-gateway.loki.svc.cluster.local").rstrip("/"),
+        loki_tenant=_env_str("LOKI_TENANT", "monitoring"),
+        # Timeout borné 5-10 s (verdict oracle).
+        loki_timeout_s=_env_float("LOKI_TIMEOUT_S", 8.0, 5.0, 10.0),
+        loki_max_lines=_env_int("LOKI_MAX_LINES", 100, 1, 500),
+        loki_max_chars=_env_int("LOKI_MAX_CHARS", 20000, 1000, 100000),
+        loki_rate_limit=_env_int("LOKI_RATE_LIMIT", 5, 1, 60),
+        loki_rate_window_s=_env_int("LOKI_RATE_WINDOW_S", 600, 60, 3600),
     )

@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,12 +16,14 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import VERSION, formatting, messages, prompting, sessions, tools
+from . import VERSION, formatting, messages, players, prompting, sessions, tools
 from .config import Config, load_config
 from .rag import Hit, RagIndex
 from .embed import try_create as try_create_embedder
 from .knowledge import KnowledgeStore, is_unsatisfactory as knowledge_is_unsatisfactory
 from .llm import LlmBusy, LlmClient, LlmError
+from .loki import RateLimiter
+from .profiles import ProfileExtractor, select_relevant_items
 from .rag import RagIndex
 from .sessions import Session, SessionStore, sanitize_player_name
 from indexing.build_index import ensure_index
@@ -46,6 +49,8 @@ class AppState:
     manifest: dict
     knowledge: object | None = None
     embedder: object | None = None
+    profile_jobs: object | None = None
+    loki_limiter: object | None = None
     started_at: float = field(default_factory=time.time)
     compacting: set[str] = field(default_factory=set)
     metrics: dict = field(default_factory=lambda: {
@@ -100,6 +105,7 @@ def _fallback(
         "result": result,
         "status": status,
         "session_reset": session_reset,
+        "actions": [],
         "meta": {"retrieval": "none", "source_count": 0},
     }
 
@@ -169,15 +175,20 @@ async def lifespan(app: FastAPI):
         knowledge = KnowledgeStore(sessions_db.parent / "knowledge.sqlite")
     except sqlite3.Error as exc:  # pragma: no cover - jamais bloquant
         log.warning("base de connaissances indisponible : %s", exc)
+    llm_client = LlmClient(cfg)
     state = AppState(
         cfg=cfg,
         index=index,
         persona=persona,
-        llm=LlmClient(cfg),
+        llm=llm_client,
         store=SessionStore(cfg.session_ttl_minutes, db_path=sessions_db),
         manifest=manifest,
         knowledge=knowledge,
         embedder=try_create_embedder(),
+        profile_jobs=(
+            ProfileExtractor(knowledge, llm_client, cfg.llm_aux_slot) if knowledge is not None else None
+        ),
+        loki_limiter=RateLimiter(cfg.loki_rate_limit, cfg.loki_rate_window_s),
     )
     if index_error:
         state.manifest["error"] = index_error
@@ -321,6 +332,29 @@ async def session_reset(request: Request) -> JSONResponse:
     return JSONResponse(content={"status": "ok"})
 
 
+@app.post("/v1/profile/purge")
+async def profile_purge(request: Request) -> JSONResponse:
+    """Commande d'oubli : purge immédiate du profil positif d'un joueur."""
+    body = await request.body()
+    if len(body) > MAX_BODY_BYTES:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "corps trop volumineux"})
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "JSON invalide"})
+    player = payload.get("player") if isinstance(payload, dict) else None
+    if not isinstance(player, str) or not PLAYER_NAME_RE.match(player):
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "player invalide"})
+    state: AppState = request.app.state.bot
+    if state.knowledge is None:
+        return JSONResponse(status_code=503, content={"status": "error", "detail": "base indisponible"})
+    if state.profile_jobs is not None:
+        state.profile_jobs.cancel(player)  # un job en attente ne doit pas revivifier le profil
+    purged = state.knowledge.purge_profile(player)
+    log.info("purge profil joueur=%s éléments=%s", player, purged)
+    return JSONResponse(content={"status": "ok", "player": player, "purged": purged})
+
+
 @app.post("/v1/chat")
 async def chat(request: Request) -> JSONResponse:
     body = await request.body()
@@ -349,6 +383,17 @@ async def chat(request: Request) -> JSONResponse:
     ):
         return JSONResponse(status_code=400, content=_fallback(request_id, result=""))
 
+    # Anti-usurpation : deux structures DISTINCTES, validées côté service. Le speaker
+    # authentifié est la seule identité (et le seul porteur de is_bkadmin) ; jamais
+    # inféré du pseudo ni du texte.
+    presence = players.parse_presence(
+        payload.get("authenticated_speaker"),
+        payload.get("online_players_snapshot"),
+        player_name,
+    )
+    if presence is None:
+        return JSONResponse(status_code=400, content=_fallback(request_id, result=""))
+
     state: AppState = request.app.state.bot
     if state.index is None or not state.persona:
         return JSONResponse(status_code=503, content=_fallback(request_id))
@@ -365,6 +410,8 @@ async def chat(request: Request) -> JSONResponse:
         code, response = await _handle_chat(
             state, session, request_id, player_name, query, detail,
             room_messages=_sanitize_room_messages(payload.get("room_messages")),
+            presence=presence,
+            session_id=session_id,
         )
     finally:
         session.lock.release()
@@ -374,11 +421,17 @@ async def chat(request: Request) -> JSONResponse:
 async def _handle_chat(
     state: AppState, session: Session, request_id: str, player_name: str, query: str, detail: bool,
     room_messages: list[str] | None = None,
+    presence: players.Presence | None = None,
+    session_id: str = "",
 ) -> tuple[int, dict]:
     cfg = state.cfg
     max_tokens = cfg.llm_detail_max_tokens if detail else cfg.llm_max_tokens
     max_len = 2000 if detail else 1000
     started = time.time()
+    speaker = presence.speaker if presence is not None else None
+    is_bkadmin = bool(speaker and speaker.is_bkadmin)
+    turn_id = request_id or uuid.uuid4().hex[:12]
+    turn_date = tools.current_date_iso(cfg.tz_name)
 
     # 0) Évolution : réaction du joueur sur la réponse précédente (« faux » → trou)
     if state.knowledge is not None and session.turns:
@@ -440,28 +493,66 @@ async def _handle_chat(
         if state.knowledge is not None:
             state.knowledge.register_missing(query, "aucun extrait documentaire")
 
-    # 4) Le tour = enveloppe user figée (date, sources, ambiance du salon, question)
+    # 4) Le tour = enveloppe user figée (joueurs en ligne, profil positif, date,
+    #    sources, ambiance du salon, question)
+    profile_items: list[str] = []
+    if state.knowledge is not None and presence is not None:
+        selected = select_relevant_items(
+            state.knowledge.list_profile_items(presence.speaker.name), query, limit=5
+        )
+        profile_items = [item["texte"] for item in selected]
     turn = prompting.build_turn_messages(
         player_name, tools.current_time_text(cfg.tz_name), hits, query,
         detail=detail, room_messages=room_messages,
+        presence=presence, profile_items=profile_items,
     )
     prompt_messages = session.assemble(state.persona, turn)
 
+    action: dict | None = None
     try:
         content, usage = await state.llm.chat(
             prompt_messages, max_tokens=max_tokens, slot=cfg.llm_main_slot
         )
         tool_call = tools.parse_tool_call(content)
-        if tool_call:
+        if tool_call and tool_call["name"] in tools.ACTION_TOOLS:
+            # Action de zone : JAMAIS exécutée côté service → champ `actions`
+            # (uuid côté service, max 1). Le jeu exécute et annonce le résultat.
+            action = tools.build_action(tool_call)
+            turn.append({"role": "assistant", "content": content})
+            turn.append(prompting.build_action_followup(tool_call["name"], action))
+            prompt_messages = session.assemble(state.persona, turn)
+            try:
+                content, usage = await state.llm.chat(
+                    prompt_messages, max_tokens=max_tokens, slot=cfg.llm_main_slot
+                )
+                reply = formatting.clean_reply(content, max_len=max_len)
+            except (LlmBusy, LlmError):
+                reply = messages.ACTION_PENDING
+            if formatting.promises_action_success(reply):
+                # Filet de sécurité : jamais d'annonce de succès pour une action area.
+                reply = messages.ACTION_PENDING
+        elif tool_call and tool_call["name"] == tools.TOOL_SEARCH_LOKI and not is_bkadmin:
+            # Outil Loki réservé aux admins (is_bkadmin authentifié) : ni offert ni
+            # exécuté pour quiconque d'autre, quel que soit le pseudo ou le texte.
+            reply = messages.LOKI_ADMIN_ONLY
+        elif tool_call:
             # Tour d'outil append-only : réponse brute, résultat, relance, réponse finale.
-            tool_output = await tools.exec_tool(tool_call["name"], tool_call["args"], cfg, player_name)
+            ctx = tools.ToolContext(
+                player=player_name,
+                is_bkadmin=is_bkadmin,
+                is_public_session=session_id.endswith(":public"),
+                limiter=state.loki_limiter,
+            )
+            tool_output = await tools.exec_tool(tool_call["name"], tool_call["args"], cfg, player_name, ctx=ctx)
             turn.append({"role": "assistant", "content": content})
             turn.append(prompting.build_tool_followup(tool_call["name"], tool_output))
             prompt_messages = session.assemble(state.persona, turn)
             content, usage = await state.llm.chat(
                 prompt_messages, max_tokens=max_tokens, slot=cfg.llm_main_slot
             )
-        reply = formatting.clean_reply(content, max_len=max_len)
+            reply = formatting.clean_reply(content, max_len=max_len)
+        else:
+            reply = formatting.clean_reply(content, max_len=max_len)
     except tools.ToolUnavailable as exc:
         log.warning("outil indisponible (%s) : %s", request_id, exc)
         reply = messages.FALLBACK_TOOL_UNAVAILABLE
@@ -475,6 +566,7 @@ async def _handle_chat(
             "result": reply,
             "status": "degraded",
             "session_reset": _take_reset_flag(session),
+            "actions": [],
             "meta": {"retrieval": "hit" if hits else "miss", "source_count": len(hits)},
         }
     except LlmBusy as exc:
@@ -489,6 +581,11 @@ async def _handle_chat(
     if not sessions.is_greeting(query):
         session.commit_turn(turn)
         state.store.commit(session)
+    # Profils positifs : extraction APRÈS la réponse, en tâche de fond (zéro latence
+    # de chat), UN SEUL job en attente par joueur, depuis le SEUL message du speaker
+    # authentifié (jamais les autres joueurs, jamais les journaux).
+    if state.profile_jobs is not None and presence is not None and not sessions.is_greeting(query):
+        state.profile_jobs.schedule(presence.speaker.name, query, turn_id, turn_date)
     # Évolution : « je ne sais pas » ou question strictement sans documentation
     # = trou de connaissance auto-détecté (salutations et connaissances déjà
     # enseignées via /bkremember exceptées).
@@ -509,6 +606,8 @@ async def _handle_chat(
         "result": reply,
         "status": status_text,
         "session_reset": _take_reset_flag(session),
+        # Max 1 action par réponse ; jamais de champ requester/owner/pos1/pos2/recursive.
+        "actions": [action] if action else [],
         "meta": {"retrieval": "hit" if hits else "miss", "source_count": len(hits)},
     }
 

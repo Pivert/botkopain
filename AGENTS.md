@@ -16,6 +16,23 @@ BotKopain is a French-speaking AI bot for Luanti (formerly Minetest). It uses th
 /bktestextract     # Test player name extraction from messages
 ```
 
+### Syntax check (no Luanti needed)
+Validate Lua syntax with `luac5.1 -p` via an Alpine container (the Luanti Lua version):
+```bash
+docker run --rm -v "$PWD":/mod:ro alpine sh -c 'apk add -q lua5.1 && luac5.1 -p /mod/*.lua'
+```
+This only checks syntax — always complete with an in-game test (see above).
+
+### Crash lessons (prod) — apply to every new handler
+- **Wrap tool action handlers in `pcall`** so a runtime error degrades into a French error
+  message instead of a `ServerError` that kills the server. A single unguarded error in an
+  async HTTP callback crashed prod once — every handler that touches game state or parses
+  service responses must be `pcall`-protected.
+- **Declare `local` helpers before the code that references them.** In Lua a `local` is visible
+  only from its declaration line onward; a forward reference silently reads as `nil` and crashes
+  at call time (the prod crash: `attempt to call a nil value` on a local function used above its
+  declaration). Order: helpers first, then registration.
+
 ### Development Testing
 - Start Luanti server with this mod in the `mods/` directory
 - Ensure `secure.http_mods = botkopain` in minetest.conf
@@ -48,6 +65,7 @@ BotKopain is a French-speaking AI bot for Luanti (formerly Minetest). It uses th
 - **init.lua**: Main entry point, chat handling, commands
 - **ai_client.lua**: HTTP client for the botkopain-rag AI service (RAG + LLM)
 - **tools_http_fixed.lua**: HTTP tools for death coordinate search
+- **areas_tools.lua**: AI tool actions `create_area` / `request_remove_area` — on-demand areas, two-step removal confirmed with `oui <code>`, owner-only, 17³ max, 3 areas/player, 30 s cooldown
 - **readbooks.lua**: Book export functionality
 - **bookplayer_manager.lua**: Player management for book extraction
 

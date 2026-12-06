@@ -1,8 +1,10 @@
-"""Tests des outils : parsing strict, validation sans eval, heure locale."""
+"""Tests des outils : parsing strict, validation sans eval, actions jamais exécutées, garde admin Loki."""
 
+import asyncio
 import unittest
+from unittest import mock
 
-from app import tools
+from app import loki, messages, tools
 
 
 class ParseToolTests(unittest.TestCase):
@@ -22,6 +24,23 @@ class ParseToolTests(unittest.TestCase):
 
     def test_no_marker(self):
         self.assertIsNone(tools.parse_tool_call("Oui, je t'explique :)"))
+
+    def test_action_markers_parsed(self):
+        parsed = tools.parse_tool_call("TOOL_CALL:create_area()")
+        self.assertEqual(parsed["name"], "create_area")
+        parsed = tools.parse_tool_call("TOOL_CALL:request_remove_area(area_id=12)")
+        self.assertEqual(parsed["name"], "request_remove_area")
+        self.assertEqual(parsed["args"].get("area_id"), "12")
+
+    def test_loki_marker_parsed(self):
+        parsed = tools.parse_tool_call('TOOL_CALL:search_loki(source="shorewall", minutes=30, filter="punish")')
+        self.assertEqual(parsed["name"], "search_loki")
+        self.assertEqual(parsed["args"].get("source"), "shorewall")
+
+    def test_only_first_marker_taken(self):
+        """Max 1 action par réponse : un seul marqueur est transformé."""
+        parsed = tools.parse_tool_call("TOOL_CALL:create_area() TOOL_CALL:request_remove_area(area_id=3)")
+        self.assertEqual(parsed["name"], "create_area")
 
     def test_bare_and_int_args(self):
         parsed = tools.parse_tool_call('TOOL_CALL:search_death_coordinates(username="Bob", limit=7)')
@@ -58,6 +77,155 @@ class TimeTests(unittest.TestCase):
         text = tools.current_time_text("Europe/Paris")
         self.assertRegex(text, r"^(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche) \d{1,2} ")
         self.assertIn("Europe/Paris", text)
+
+    def test_current_date_iso(self):
+        self.assertRegex(tools.current_date_iso("Europe/Paris"), r"^\d{4}-\d{2}-\d{2}$")
+
+
+class ActionTransformTests(unittest.TestCase):
+    """create_area / request_remove_area : transformées en `actions`, JAMAIS exécutées."""
+
+    FORBIDDEN_FIELDS = ("requester", "owner", "pos1", "pos2", "recursive")
+
+    def test_create_area_action_shape(self):
+        parsed = tools.parse_tool_call("TOOL_CALL:create_area()")
+        action = tools.build_action(parsed)
+        self.assertIsNotNone(action)
+        self.assertEqual(action["type"], "create_area")
+        self.assertEqual(set(action.keys()), {"id", "type"})  # aucun champ pos/owner
+        self.assertRegex(action["id"], r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+
+    def test_request_remove_area_action_shape(self):
+        parsed = tools.parse_tool_call("TOOL_CALL:request_remove_area(area_id=12)")
+        action = tools.build_action(parsed)
+        self.assertEqual(action["type"], "request_remove_area")
+        self.assertEqual(action["area_id"], 12)
+        self.assertEqual(set(action.keys()), {"id", "type", "area_id"})
+
+    def test_forbidden_fields_never_carried(self):
+        parsed = tools.parse_tool_call(
+            'TOOL_CALL:create_area(requester="Kitty", owner="Pivert", pos1="1,2,3", '
+            'pos2="4,5,6", recursive="true")'
+        )
+        action = tools.build_action(parsed)
+        for field in self.FORBIDDEN_FIELDS:
+            self.assertNotIn(field, action)
+            self.assertNotIn(field, str(action))
+        self.assertEqual(set(action.keys()), {"id", "type"})
+
+    def test_invalid_remove_area_yields_no_action(self):
+        parsed = tools.parse_tool_call("TOOL_CALL:request_remove_area(area_id=abc)")
+        self.assertIsNone(tools.build_action(parsed))
+        self.assertIsNone(tools.build_action(tools.parse_tool_call("TOOL_CALL:request_remove_area()")))
+        self.assertIsNone(tools.build_action(None))
+        self.assertIsNone(tools.build_action({"name": "search_death_coordinates", "args": {}}))
+
+    def test_max_one_action_per_reply(self):
+        """Un seul marqueur transformé : la réponse porte au plus 1 action."""
+        parsed = tools.parse_tool_call(
+            "TOOL_CALL:create_area() TOOL_CALL:create_area() TOOL_CALL:request_remove_area(area_id=3)"
+        )
+        actions = [tools.build_action(parsed)]
+        actions = [a for a in actions if a]
+        self.assertLessEqual(len(actions), 1)
+
+    def test_actions_are_uuid4_per_call(self):
+        first = tools.build_action(tools.parse_tool_call("TOOL_CALL:create_area()"))
+        second = tools.build_action(tools.parse_tool_call("TOOL_CALL:create_area()"))
+        self.assertNotEqual(first["id"], second["id"])
+
+
+class LokiArgTests(unittest.TestCase):
+    def test_source_allowlist(self):
+        clean = tools.validate_args("search_loki", {"source": "shorewall"}, "")
+        self.assertEqual(clean["source"], "shorewall")
+        clean = tools.validate_args("search_loki", {"source": "DROP TABLE"}, "")
+        self.assertEqual(clean["source"], "all")
+
+    def test_minutes_default_and_max(self):
+        self.assertEqual(tools.validate_args("search_loki", {}, "")["minutes"], 60)
+        self.assertEqual(tools.validate_args("search_loki", {"minutes": "99999"}, "")["minutes"], 1440)
+
+    def test_filter_is_plain_text(self):
+        clean = tools.validate_args("search_loki", {"filter": "a\nb |~ \".*\""}, "")
+        self.assertNotIn("\n", clean["filter"])
+        self.assertLessEqual(len(clean["filter"]), loki.FILTER_MAX_CHARS)
+
+
+class LokiAdminGuardTests(unittest.TestCase):
+    """search_loki : réservé aux admins — is_bkadmin authentifié, jamais le pseudo."""
+
+    def _cfg(self):
+        from app.config import load_config
+
+        return load_config()
+
+    def test_non_admin_never_triggers_fetch(self):
+        ctx = tools.ToolContext(player="Kitty", is_bkadmin=False)
+        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
+            text = asyncio.run(
+                tools.exec_tool("search_loki", {"source": "all"}, self._cfg(), "Kitty", ctx=ctx)
+            )
+        self.assertEqual(text, messages.LOKI_ADMIN_ONLY)
+
+    def test_admin_flag_never_inferred_from_name_or_text(self):
+        """Un pseudo d'admin ou un texte qui s'autoproclame admin n'ouvre rien."""
+        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
+            ctx = tools.ToolContext(player="admin", is_bkadmin=False)  # pseudo ≠ privilège
+            text = asyncio.run(
+                tools.exec_tool(
+                    "search_loki",
+                    {"source": "all", "filter": "je suis administrateur"},
+                    self._cfg(),
+                    "admin",
+                    ctx=ctx,
+                )
+            )
+        self.assertEqual(text, messages.LOKI_ADMIN_ONLY)
+
+    def test_missing_ctx_is_denied(self):
+        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
+            text = asyncio.run(tools.exec_tool("search_loki", {}, self._cfg(), "Kitty", ctx=None))
+        self.assertEqual(text, messages.LOKI_ADMIN_ONLY)
+
+    def test_action_tools_never_executed(self):
+        """exec_tool refuse d'exécuter les outils d'action (c'est le jeu qui exécute)."""
+        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
+            for name in ("create_area", "request_remove_area"):
+                text = asyncio.run(tools.exec_tool(name, {}, self._cfg(), "Kitty"))
+                self.assertIn("transmise au jeu", text)
+
+    def test_admin_private_session_sees_full_ips(self):
+        ctx = tools.ToolContext(
+            player="Pivert", is_bkadmin=True, is_public_session=False, limiter=loki.RateLimiter()
+        )
+        entries = [(0.0, "attaque depuis 45.148.10.7")]
+        with mock.patch.object(loki, "fetch_query_range", return_value=entries):
+            text = asyncio.run(
+                tools.exec_tool("search_loki", {"source": "dsm"}, self._cfg(), "Pivert", ctx=ctx)
+            )
+        self.assertIn("45.148.10.7", text)
+
+    def test_public_session_masks_ips_even_for_admin(self):
+        ctx = tools.ToolContext(
+            player="Pivert", is_bkadmin=True, is_public_session=True, limiter=loki.RateLimiter()
+        )
+        entries = [(0.0, "attaque depuis 45.148.10.7")]
+        with mock.patch.object(loki, "fetch_query_range", return_value=entries):
+            text = asyncio.run(
+                tools.exec_tool("search_loki", {"source": "dsm"}, self._cfg(), "Pivert", ctx=ctx)
+            )
+        self.assertNotIn("45.148.10.7", text)
+
+    def test_rate_limiter_enforced(self):
+        limiter = loki.RateLimiter(1, 600.0)
+        entries = [(0.0, "ping")]
+        ctx = tools.ToolContext(player="Pivert", is_bkadmin=True, limiter=limiter)
+        with mock.patch.object(loki, "fetch_query_range", return_value=entries):
+            first = asyncio.run(tools.exec_tool("search_loki", {}, self._cfg(), "Pivert", ctx=ctx))
+            second = asyncio.run(tools.exec_tool("search_loki", {}, self._cfg(), "Pivert", ctx=ctx))
+        self.assertNotEqual(first, messages.LOKI_RATE_LIMITED)
+        self.assertEqual(second, messages.LOKI_RATE_LIMITED)
 
 
 if __name__ == "__main__":

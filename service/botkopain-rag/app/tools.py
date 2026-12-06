@@ -1,19 +1,39 @@
-"""Outils du bot : parsing strict des marqueurs, validation d'arguments, exécution Bones."""
+"""Outils du bot : parsing strict des marqueurs, validation d'arguments, exécution.
+
+Trois familles de marqueurs :
+- exécutés CÔTÉ SERVICE (comme Bones) : `search_death_coordinates`, `search_loki`
+  (ce dernier réservé aux admins — garde `authenticated_speaker.is_bkadmin`, jamais
+  inféré du pseudo ni du texte) ;
+- JAMAIS exécutés côté service : `create_area`, `request_remove_area` → transformés
+  en champ `actions` de la réponse (uuid généré côté service, max 1) ; c'est le jeu
+  qui exécute et qui annonce le résultat ;
+- tout le reste est rejeté.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import urllib.error
 import urllib.request
+import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from . import loki, messages
 from .config import Config
 
 TOOL_NAME = "search_death_coordinates"
-ALLOWED_TOOLS = {TOOL_NAME}
+TOOL_SEARCH_LOKI = "search_loki"
+TOOL_CREATE_AREA = "create_area"
+TOOL_REQUEST_REMOVE_AREA = "request_remove_area"
+
+EXECUTED_TOOLS = {TOOL_NAME, TOOL_SEARCH_LOKI}
+ACTION_TOOLS = {TOOL_CREATE_AREA, TOOL_REQUEST_REMOVE_AREA}
+ALLOWED_TOOLS = EXECUTED_TOOLS | ACTION_TOOLS
 
 # Tolérant aux coquilles du modèle observées en réel : TOOOL_CALL, TOOLCALL, tool call...
 _TOOL_CALL_RE = re.compile(r"T?O{1,3}L[_\s]?CALL\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.IGNORECASE)
@@ -32,8 +52,23 @@ class ToolUnavailable(Exception):
     """Le service d'outils (Bones) ne répond pas."""
 
 
+@dataclass
+class ToolContext:
+    """Contexte d'exécution : identité et privilège viennent UNIQUEMENT de Luanti."""
+
+    player: str = ""
+    is_bkadmin: bool = False
+    is_public_session: bool = False
+    limiter: object | None = None
+
+    @property
+    def allow_full_ips(self) -> bool:
+        """IP complètes seulement en session privée ET bkadmin."""
+        return self.is_bkadmin and not self.is_public_session
+
+
 def parse_tool_call(text: str) -> dict | None:
-    """Extrait un TOOL_CALL strict ; None si absent, inconnu ou invalide."""
+    """Extrait un TOOL_CALL strict (le premier) ; None si absent, inconnu ou invalide."""
     if not text:
         return None
     match = _TOOL_CALL_RE.search(text)
@@ -50,24 +85,57 @@ def parse_tool_call(text: str) -> dict | None:
 
 def validate_args(name: str, raw_args: dict, default_username: str) -> dict:
     """Assainit les arguments (aucun eval) : valeurs autorisées uniquement."""
-    if name != TOOL_NAME:
+    if name == TOOL_NAME:
+        clean: dict = {}
+        username = (raw_args.get("username") or "").strip()
+        if username and _USERNAME_RE.match(username) and username.lower() not in ("botkopain", "kopain", "bk"):
+            clean["username"] = username
+        else:
+            clean["username"] = default_username
+        for date_key in ("start_date", "end_date", "date"):
+            value = (raw_args.get(date_key) or "").strip()
+            if value and _DATE_RE.match(value):
+                clean[date_key] = value
+        limit_raw = (raw_args.get("limit") or "").strip()
+        if limit_raw.isdigit():
+            clean["limit"] = max(1, min(10, int(limit_raw)))
+        else:
+            clean["limit"] = 3
+        return clean
+    if name == TOOL_SEARCH_LOKI:
+        return {
+            "source": loki.validate_source(raw_args.get("source")),
+            "minutes": loki.validate_minutes(raw_args.get("minutes")),
+            "filter": loki.validate_filter(raw_args.get("filter")),
+        }
+    if name == TOOL_REQUEST_REMOVE_AREA:
+        area_raw = (raw_args.get("area_id") or "").strip()
+        if area_raw.isdigit():
+            return {"area_id": max(1, min(10_000_000, int(area_raw)))}
         return {}
-    clean: dict = {}
-    username = (raw_args.get("username") or "").strip()
-    if username and _USERNAME_RE.match(username) and username.lower() not in ("botkopain", "kopain", "bk"):
-        clean["username"] = username
-    else:
-        clean["username"] = default_username
-    for date_key in ("start_date", "end_date", "date"):
-        value = (raw_args.get(date_key) or "").strip()
-        if value and _DATE_RE.match(value):
-            clean[date_key] = value
-    limit_raw = (raw_args.get("limit") or "").strip()
-    if limit_raw.isdigit():
-        clean["limit"] = max(1, min(10, int(limit_raw)))
-    else:
-        clean["limit"] = 3
-    return clean
+    # create_area() n'argumente rien — et aucun autre champ (requester/owner/pos1/
+    # pos2/recursive) n'est jamais retransmis.
+    return {}
+
+
+def build_action(tool_call: dict | None) -> dict | None:
+    """Transforme un marqueur d'action en entrée `actions` — JAMAIS exécuté côté service.
+
+    Sortie bornée : {id, type} ou {id, type, area_id} uniquement. Aucun champ
+    requester/owner/pos1/pos2/recursive ne sort d'ici, quel que soit le marqueur.
+    Au plus une action par réponse (le premier marqueur seul est transformé).
+    """
+    if not isinstance(tool_call, dict):
+        return None
+    name = tool_call.get("name")
+    if name == TOOL_CREATE_AREA:
+        return {"id": str(uuid.uuid4()), "type": "create_area"}
+    if name == TOOL_REQUEST_REMOVE_AREA:
+        clean = validate_args(name, tool_call.get("args") or {}, "")
+        if "area_id" not in clean:
+            return None
+        return {"id": str(uuid.uuid4()), "type": "request_remove_area", "area_id": clean["area_id"]}
+    return None
 
 
 def current_time_text(tz_name: str = "Europe/Paris") -> str:
@@ -83,6 +151,14 @@ def current_time_text(tz_name: str = "Europe/Paris") -> str:
     return text
 
 
+def current_date_iso(tz_name: str = "Europe/Paris") -> str:
+    """Date courante (AAAA-MM-JJ) — horodatage de preuve des profils."""
+    try:
+        return datetime.now(ZoneInfo(tz_name)).date().isoformat()
+    except Exception:  # noqa: BLE001 - repli sur la date locale
+        return datetime.now().date().isoformat()
+
+
 def _post_json(url: str, payload: dict, timeout: float) -> dict:
     request = urllib.request.Request(
         url,
@@ -94,10 +170,19 @@ def _post_json(url: str, payload: dict, timeout: float) -> dict:
         return json.loads(response.read().decode("utf-8"))
 
 
-async def exec_tool(name: str, args: dict, cfg: Config, default_username: str) -> str:
-    """Exécute un outil approuvé ; renvoie un texte injectable dans le prompt."""
-    if name != TOOL_NAME:
-        return "Outil inconnu."
+async def exec_tool(name: str, args: dict, cfg: Config, default_username: str, ctx: ToolContext | None = None) -> str:
+    """Exécute un outil APPROUVÉ ; renvoie un texte injectable dans le prompt.
+
+    Les outils d'action (create_area, request_remove_area) ne sont jamais exécutés
+    ici : ils passent par `build_action` et le champ `actions` de la réponse.
+    """
+    if name not in EXECUTED_TOOLS:
+        return "Outil inconnu." if name not in ACTION_TOOLS else (
+            "Action non exécutée par ce service : elle est transmise au jeu, "
+            "qui annoncera le résultat."
+        )
+    if name == TOOL_SEARCH_LOKI:
+        return await _exec_search_loki(args, cfg, ctx)
     if not cfg.bones_url:
         raise ToolUnavailable("service Bones non configuré")
     clean = validate_args(name, args, default_username)
@@ -121,3 +206,24 @@ async def exec_tool(name: str, args: dict, cfg: Config, default_username: str) -
         if response.get("result"):
             return str(response["result"])
     return "Aucune coordonnée de mort trouvée."
+
+
+async def _exec_search_loki(args: dict, cfg: Config, ctx: ToolContext | None) -> str:
+    """search_loki : réservé aux admins (is_bkadmin authentifié, jamais le pseudo)."""
+    if ctx is None or not ctx.is_bkadmin:
+        return messages.LOKI_ADMIN_ONLY
+    if ctx.limiter is not None and not ctx.limiter.allow(ctx.player.lower()):
+        return messages.LOKI_RATE_LIMITED
+    clean = validate_args(TOOL_SEARCH_LOKI, args, "")
+    try:
+        return await asyncio.to_thread(
+            loki.search_loki_text,
+            cfg,
+            clean["source"],
+            clean["minutes"],
+            clean["filter"],
+            ctx.allow_full_ips,
+        )
+    except Exception as exc:  # noqa: BLE001 - Loki injoignable : message jouable, pas de crash
+        logging.getLogger("botkopain-rag").warning("search_loki indisponible : %s", exc)
+        return messages.LOKI_UNAVAILABLE
