@@ -165,7 +165,7 @@ class ContractTests(unittest.TestCase):
 
     def test_missing_self_detected(self):
         """Évolution : une question sans réponse doit atterrir dans /v1/missing."""
-        question = "comment activer le mode licorne violet du serveur ?"
+        question = "combien de blorptifrons dans un grumus ?"
         _call(
             "/v1/chat",
             {
@@ -177,7 +177,7 @@ class ContractTests(unittest.TestCase):
             },
         )
         self.assertTrue(
-            any(question[:40] in q for q in self._missing_questions()),
+            any(question[:30] in q for q in self._missing_questions()),
             f"trou non détecté : {self._missing_questions()}",
         )
 

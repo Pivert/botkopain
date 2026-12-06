@@ -41,7 +41,8 @@ _POSITIVE_RE = re.compile(
 
 # « Je ne sais pas » du bot = trou de connaissance auto-détecté
 _UNSATISFACTORY_RE = re.compile(
-    r"(pas cette information|je ne sais pas|je l'ignore|ne peux pas t'aider|pas dans la documentation)",
+    r"(pas cette information|je ne sais pas|je l'ignore|ne peux pas t'aider|pas dans la documentation|"
+    r"je ne (le )?trouve pas|je ne connais pas|aucune idée|je ne vois pas de)",
     re.IGNORECASE,
 )
 
