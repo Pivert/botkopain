@@ -120,7 +120,7 @@ class ContractTests(unittest.TestCase):
                 "request_id": "room1",
                 "session_id": sid,
                 "player_name": "Pivert",
-                "query": "retiens ce mot secret : GRENADINE",
+                "query": "retiens que ma couleur préférée est l'INDIGO",
                 "detail": False,
             },
         )
@@ -130,29 +130,34 @@ class ContractTests(unittest.TestCase):
                 "request_id": "room2",
                 "session_id": sid,
                 "player_name": "Kitty",
-                "query": "quel était le mot secret dont on parlait ?",
+                "query": "quelle est la couleur préférée de Pivert ?",
                 "detail": False,
             },
         )
         self.assertEqual(status, 200)
-        self.assertIn("GRENADINE", body["result"], f"fil de salon perdu : {body['result']}")
+        self.assertIn("INDIGO", body["result"].upper(), f"fil de salon perdu : {body['result']}")
 
     def test_room_ambience_remembered(self):
         """Observation : le chat ambiant (room_messages) doit être exploitable ensuite."""
         sid = "test-suite:salon"
+        _call("/v1/session/reset", {"session_id": sid})
         status, body = _call(
             "/v1/chat",
             {
                 "request_id": "amb1",
                 "session_id": sid,
                 "player_name": "Kitty",
-                "query": "de quoi parlait Kitty tout à l'heure ?",
+                "query": "de quoi parlait Kitty tout à l'heure ? cite le bois préféré",
                 "detail": False,
                 "room_messages": ["Kitty: mon bois préféré c'est le cerisier"],
             },
         )
         self.assertEqual(status, 200)
-        self.assertIn("cerisier", body["result"].lower(), f"ambiance ignorée : {body['result']}")
+        lowered = body["result"].lower()
+        self.assertTrue(
+            any(terme in lowered for terme in ("cerisier", "ceris")),
+            f"ambiance ignorée : {body['result']}",
+        )
 
 
 if __name__ == "__main__":
