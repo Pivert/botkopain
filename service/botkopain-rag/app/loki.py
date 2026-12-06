@@ -45,11 +45,14 @@ RATE_LIMIT_CALLS = 5
 RATE_LIMIT_WINDOW_S = 600.0  # 10 minutes
 
 # Correspondance source → sélecteur de flux LogQL (construit côté service, jamais
-# fourni par le modèle). Labels issus de la chaîne Alloy syslog + promtail k8s.
+# fourni par le modèle). Labels VÉRIFIÉS sur le gateway réel (2026-12-06) :
+# l'intake syslog porte job="syslog" + hostname (burns2, pve1-3, syno) et le
+# programme syslog dans service_name (kernel = Shorewall net-fw, CRON, …) ; les
+# flux pods k8s sont en job="<namespace>/<pod>".
 SOURCE_SELECTORS = {
-    "shorewall": '{job="syslog", program="kernel", hostname=~"burns2|burns3"}',
+    "shorewall": '{job="syslog", service_name="kernel", hostname=~"burns2|burns3"}',
     "dsm": '{job="syslog", hostname=~"syno|ds720"}',
-    "cluster": '{job=~"kubernetes-pods.*"}',
+    "cluster": '{job!="syslog"}',
     "all": '{job=~".+"}',
 }
 
