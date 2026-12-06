@@ -31,9 +31,14 @@ def extract_usage(payload: dict) -> dict:
     usage = payload.get("usage") if isinstance(payload, dict) else None
     if not isinstance(usage, dict):
         return {}
+    details = usage.get("prompt_tokens_details") or {}
+    timings = payload.get("timings") or {}
     return {
         "prompt_tokens": usage.get("prompt_tokens"),
         "completion_tokens": usage.get("completion_tokens"),
+        # None = champ absent (proxy) ; 0 = réellement aucun token de cache
+        "cached_tokens": details.get("cached_tokens") if isinstance(details, dict) else None,
+        "prompt_ms": timings.get("prompt_ms") if isinstance(timings, dict) else None,
     }
 
 
@@ -64,21 +69,30 @@ class LlmClient:
             await self._client.aclose()
             self._client = None
 
-    def build_payload(self, messages: list[dict], max_tokens: int | None = None) -> dict:
+    def build_payload(self, messages: list[dict], max_tokens: int | None = None, slot: int | None = None) -> dict:
         payload = {
             "model": self.cfg.llm_model,
             "messages": messages,
             "max_tokens": max_tokens or self.cfg.llm_max_tokens,
             "temperature": self.cfg.llm_temperature,
+            # Réutilisation explicite du cache de préfixe (append-only côté service).
+            "cache_prompt": True,
         }
+        if slot is not None:
+            # Affinité de slot (llama-server) : le cache KV vit par slot. Les appels
+            # auxiliaires (expansion/rerank/compactage) doivent viser un autre slot
+            # que la conversation principale. Nécessite --parallel >= 2 côté serveur.
+            payload["id_slot"] = slot
         if not self.cfg.llm_thinking:
             # Le thinking consommerait les tokens de sortie ; vérifié fonctionnel sur llama.cpp.
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         return payload
 
-    async def chat(self, messages: list[dict], max_tokens: int | None = None) -> tuple[str, dict]:
-        """Un appel de complétion ; renvoie (contenu visible, usage)."""
-        payload = self.build_payload(messages, max_tokens=max_tokens)
+    async def chat(
+        self, messages: list[dict], max_tokens: int | None = None, slot: int | None = None
+    ) -> tuple[str, dict]:
+        """Un appel de complétion ; renvoie (contenu visible, usage enrichi)."""
+        payload = self.build_payload(messages, max_tokens=max_tokens, slot=slot)
         try:
             await asyncio.wait_for(self._sem.acquire(), timeout=self.cfg.llm_timeout_s)
         except asyncio.TimeoutError as exc:

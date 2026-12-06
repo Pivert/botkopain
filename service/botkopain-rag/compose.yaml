@@ -28,6 +28,13 @@ services:
     tmpfs:
       - /tmp
     user: "10001:10001"
+    # Sessions de conversation PERSISTANTES (survie aux redémarrages) :
+    volumes:
+      - botkopain-sessions:/data/sessions
+    # environment:
+    #   # Affinité de slot llama.cpp (nécessite --parallel >= 2 côté serveur qwen4) :
+    #   LLM_MAIN_SLOT: "0"
+    #   LLM_AUX_SLOT: "1"
     # Option "corpus frais sans rebuild d'image" : décommenter et déposer
     # BotKopain_DocFR/doc_fr dans le volume nommé ci-dessous.
     # volumes:
@@ -37,5 +44,7 @@ services:
     #   INDEX_PATH: /tmp/rag.sqlite
     #   REBUILD_INDEX: always
 
+volumes:
+  botkopain-sessions:
 # volumes:
 #   botkopain-corpus:

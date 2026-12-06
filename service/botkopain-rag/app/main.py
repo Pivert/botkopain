@@ -19,7 +19,7 @@ from .config import Config, load_config
 from .embed import try_create as try_create_embedder
 from .llm import LlmBusy, LlmClient, LlmError
 from .rag import RagIndex
-from .sessions import Session, SessionStore
+from .sessions import Session, SessionStore, sanitize_player_name
 from indexing.build_index import ensure_index
 
 log = logging.getLogger("botkopain-rag")
@@ -44,6 +44,45 @@ class AppState:
     embedder: object | None = None
     started_at: float = field(default_factory=time.time)
     compacting: set[str] = field(default_factory=set)
+    metrics: dict = field(default_factory=lambda: {
+        "turns": 0,
+        "cache_hits": 0,
+        "cache_metrics_missing": 0,
+        "prompt_tokens_total": 0,
+        "cached_tokens_total": 0,
+        "prompt_eval_ms": [],
+        "total_ms": [],
+        "compactions": 0,
+        "compaction_failures": 0,
+        "expansions": 0,
+        "reranks": 0,
+    })
+
+    def cache_status(self) -> dict:
+        m = self.metrics
+
+        def pct(values: list, q: float):
+            if not values:
+                return None
+            ordered = sorted(values)
+            return ordered[min(len(ordered) - 1, int(q * len(ordered)))]
+
+        return {
+            "llm_cache_metrics_available": m["turns"] > m["cache_metrics_missing"],
+            "turns": m["turns"],
+            "turns_with_cache_hit": m["cache_hits"],
+            "cache_hit_ratio": round(m["cache_hits"] / m["turns"], 3) if m["turns"] else None,
+            "cached_tokens_total": m["cached_tokens_total"],
+            "prompt_tokens_total": m["prompt_tokens_total"],
+            "prompt_eval_ms_p50": pct(m["prompt_eval_ms"], 0.5),
+            "prompt_eval_ms_p95": pct(m["prompt_eval_ms"], 0.95),
+            "total_ms_p50": pct(m["total_ms"], 0.5),
+            "total_ms_p95": pct(m["total_ms"], 0.95),
+            "compactions": m["compactions"],
+            "compaction_failures": m["compaction_failures"],
+            "expansions": m["expansions"],
+            "reranks": m["reranks"],
+        }
 
 
 def _fallback(
@@ -68,6 +107,17 @@ def _load_manifest(index_path: Path) -> dict:
             return json.load(handle)
     except (OSError, ValueError):
         return {}
+
+
+def _writable_dir(directory: Path) -> bool:
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / ".write-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
 
 
 @asynccontextmanager
@@ -95,12 +145,16 @@ async def lifespan(app: FastAPI):
         persona = prompting.load_persona(cfg.persona_path)
     except OSError as exc:
         log.error("persona indisponible (%s) : %s", cfg.persona_path, exc)
+    sessions_db = cfg.sessions_db
+    if not _writable_dir(sessions_db.parent):
+        sessions_db = Path("/tmp") / "botkopain-sessions" / "sessions.sqlite"
+        log.warning("SESSIONS_DB inaccessible, repli volatile sur %s", sessions_db)
     state = AppState(
         cfg=cfg,
         index=index,
         persona=persona,
         llm=LlmClient(cfg),
-        store=SessionStore(cfg.session_ttl_minutes),
+        store=SessionStore(cfg.session_ttl_minutes, db_path=sessions_db),
         manifest=manifest,
         embedder=try_create_embedder(),
     )
@@ -165,6 +219,7 @@ async def status(request: Request) -> dict:
         },
         "bones_url_configured": bool(cfg.bones_url),
         "sessions": state.store.stats(),
+        "cache": state.cache_status(),
         "uptime_s": int(time.time() - state.started_at),
     }
 
@@ -241,12 +296,16 @@ async def _handle_chat(
     max_len = 2000 if detail else 1000
     started = time.time()
 
-    # 1) Expansion de requête : résout la synonymie (« se battre » → pvp tuer arène…)
+    # 1) Expansion de requête (synonymie) — slot auxiliaire : ne doit pas écraser le
+    #    cache de préfixe de la conversation (voir arbitrage cache KV).
     query_expanded = query
     if cfg.query_expansion:
         try:
-            expansion, _ = await state.llm.chat(prompting.build_expansion_messages(query), max_tokens=60)
+            expansion, _ = await state.llm.chat(
+                prompting.build_expansion_messages(query), max_tokens=60, slot=cfg.llm_aux_slot
+            )
             query_expanded = prompting.merge_expansion(query, expansion)
+            state.metrics["expansions"] += 1
         except LlmError as exc:
             log.info("expansion indisponible, requête brute (%s)", exc)
 
@@ -254,63 +313,71 @@ async def _handle_chat(
     final_k = cfg.rag_k * (2 if detail else 1)
     pool = state.index.search(query_expanded, k=max(final_k * 3, 24), embedder=state.embedder)
 
-    # 3) Ré-ordonnancement par le modèle sur les titres/amorces, puis coupe au budget
+    # 3) Ré-ordonnancement par le modèle (slot auxiliaire), puis coupe au budget
     if cfg.rerank and len(pool) > final_k:
         try:
-            verdict, _ = await state.llm.chat(prompting.build_rerank_messages(query, pool), max_tokens=40)
+            verdict, _ = await state.llm.chat(
+                prompting.build_rerank_messages(query, pool), max_tokens=40, slot=cfg.llm_aux_slot
+            )
             pool = prompting.apply_rerank(prompting.parse_rerank(verdict, len(pool)), pool)
+            state.metrics["reranks"] += 1
         except LlmError as exc:
             log.info("rerank indisponible, ordre BM25 conservé (%s)", exc)
     hits = pool[:final_k]
-
     if not hits:
         # Boucle de rétroaction : les questions sans extrait révèlent les trous du corpus.
         log.warning("aucun extrait documentaire pour: %r (joueur=%s)", query, player_name)
-    context_block = prompting.build_context_block(
-        hits,
-        player_name,
-        tools.current_time_text(cfg.tz_name),
-        session.summary_texts(),
-        max_chars=prompting.MAX_CONTEXT_CHARS_DETAIL if detail else prompting.MAX_CONTEXT_CHARS,
+
+    # 4) Le tour = enveloppe user figée (date, sources, question) — jamais réécrite ensuite
+    turn = prompting.build_turn_messages(
+        player_name, tools.current_time_text(cfg.tz_name), hits, query, detail=detail
     )
-    prompt_messages = prompting.build_messages(
-        state.persona, context_block, session.prompt_history(), query
-    )
+    prompt_messages = session.assemble(state.persona, turn)
+
     try:
-        content, usage = await state.llm.chat(prompt_messages, max_tokens=max_tokens)
+        content, usage = await state.llm.chat(
+            prompt_messages, max_tokens=max_tokens, slot=cfg.llm_main_slot
+        )
         tool_call = tools.parse_tool_call(content)
         if tool_call:
-            try:
-                tool_output = await tools.exec_tool(tool_call["name"], tool_call["args"], cfg, player_name)
-            except tools.ToolUnavailable as exc:
-                log.warning("outil indisponible (%s) : %s", request_id, exc)
-                reply = messages.FALLBACK_TOOL_UNAVAILABLE
-                state.store.add_exchange(session, query, reply)
-                _schedule_compaction(state, session)
-                return 200, {
-                    "request_id": request_id,
-                    "result": reply,
-                    "status": "degraded",
-                    "session_reset": _take_reset_flag(session),
-                    "meta": {"retrieval": "hit" if hits else "miss", "source_count": len(hits)},
-                }
-            followup = prompting.build_tool_followup(tool_call["name"], tool_output)
-            prompt_messages = prompt_messages + [
-                {"role": "assistant", "content": content},
-                {"role": "user", "content": followup},
-            ]
-            content, usage = await state.llm.chat(prompt_messages, max_tokens=max_tokens)
+            # Tour d'outil append-only : réponse brute, résultat, relance, réponse finale.
+            tool_output = await tools.exec_tool(tool_call["name"], tool_call["args"], cfg, player_name)
+            turn.append({"role": "assistant", "content": content})
+            turn.append(prompting.build_tool_followup(tool_call["name"], tool_output))
+            prompt_messages = session.assemble(state.persona, turn)
+            content, usage = await state.llm.chat(
+                prompt_messages, max_tokens=max_tokens, slot=cfg.llm_main_slot
+            )
         reply = formatting.clean_reply(content, max_len=max_len)
+    except tools.ToolUnavailable as exc:
+        log.warning("outil indisponible (%s) : %s", request_id, exc)
+        reply = messages.FALLBACK_TOOL_UNAVAILABLE
+        turn.append({"role": "assistant", "content": reply})
+        if not sessions.is_greeting(query):
+            session.commit_turn(turn)
+            state.store.commit(session)
+        _schedule_compaction(state, session)
+        return 200, {
+            "request_id": request_id,
+            "result": reply,
+            "status": "degraded",
+            "session_reset": _take_reset_flag(session),
+            "meta": {"retrieval": "hit" if hits else "miss", "source_count": len(hits)},
+        }
     except LlmBusy as exc:
         log.warning("LLM saturé (%s) : %s", request_id, exc)
         return 429, _fallback(request_id, result=messages.FALLBACK_BUSY)
     except LlmError as exc:
+        # Panne LLM : le tour en cours est perdu, les tours déjà gravés survivent.
         log.error("LLM indisponible (%s) : %s", request_id, exc)
         return 200, _fallback(request_id)
 
-    _log_turn(request_id, player_name, hits, usage, time.time() - started)
-    state.store.add_exchange(session, query, reply)
+    turn.append({"role": "assistant", "content": reply})
+    if not sessions.is_greeting(query):
+        session.commit_turn(turn)
+        state.store.commit(session)
     _schedule_compaction(state, session)
+    _record_turn(state, session, request_id, player_name, usage, time.time() - started, hits)
     status_text = "ok" if reply != messages.FALLBACK_EMPTY else "degraded"
     return 200, {
         "request_id": request_id,
@@ -328,20 +395,42 @@ def _take_reset_flag(session: Session) -> bool:
 
 
 def _schedule_compaction(state: AppState, session: Session) -> None:
-    """Compacte après la réponse ; en cas d'échec répété, tronque sans bloquer le joueur."""
-    if not state.store.needs_compaction(session) or session.session_id in state.compacting:
+    """Compactage = ouverture d'une nouvelle epoch (miss de cache ponctuel assumé).
+
+    Les 5 plus anciens tours fondent dans le résumé cumulatif ; les 5 récents
+    restent inchangés (préfixe réutilisable). En cas d'échec du résumé, les vieux
+    tours sont écartés quand même (mémoire partielle perdue, signalée au client).
+    """
+    if not session.needs_compaction() or session.session_id in state.compacting:
         return
     state.compacting.add(session.session_id)
 
     async def _run() -> None:
-        async def summarizer(conversation_text: str) -> str | None:
-            prompt = prompting.build_compaction_messages(conversation_text)
-            content, _ = await state.llm.chat(prompt, max_tokens=COMPACT_TOKENS)
-            return formatting.to_single_line(content, max_len=400) or None
-
         try:
             async with session.lock:
-                await state.store.compact(session, summarizer, on_failure="truncate")
+                batch = session.turns[: sessions.COMPACT_BATCH]
+                rest = session.turns[sessions.COMPACT_BATCH :]
+                try:
+                    content, _ = await state.llm.chat(
+                        prompting.build_compaction_messages(
+                            session.rolling_summary, prompting.format_turns_text(batch)
+                        ),
+                        max_tokens=200,
+                        slot=state.cfg.llm_aux_slot,
+                    )
+                    summary = formatting.to_single_line(content, max_len=sessions.MAX_SUMMARY_CHARS)
+                    if summary and summary != messages.FALLBACK_EMPTY:
+                        session.rolling_summary = summary[: sessions.MAX_SUMMARY_CHARS]
+                        state.metrics["compactions"] += 1
+                    else:
+                        session.reset_happened = True
+                        state.metrics["compaction_failures"] += 1
+                except LlmError:
+                    session.reset_happened = True
+                    state.metrics["compaction_failures"] += 1
+                session.turns = rest
+                session.epoch += 1
+                state.store.commit(session)
         except Exception:  # noqa: BLE001 - la compaction ne casse jamais le chat
             log.exception("compactage échoué pour %s", session.session_id)
         finally:
@@ -350,15 +439,33 @@ def _schedule_compaction(state: AppState, session: Session) -> None:
     asyncio.create_task(_run())
 
 
-def _log_turn(request_id: str, player_name: str, hits, usage: dict, elapsed: float) -> None:
+def _record_turn(
+    state: AppState, session: Session, request_id: str, player_name: str,
+    usage: dict, elapsed: float, hits,
+) -> None:
+    """Métriques cache/latence — jamais le texte des messages."""
+    metrics = state.metrics
+    metrics["turns"] += 1
+    prompt_tokens = usage.get("prompt_tokens") or 0
+    cached = usage.get("cached_tokens")
+    metrics["prompt_tokens_total"] += prompt_tokens
+    if cached is None:
+        metrics["cache_metrics_missing"] += 1
+    else:
+        metrics["cached_tokens_total"] += cached
+        if cached > 0:
+            metrics["cache_hits"] += 1
+    if usage.get("prompt_ms") is not None:
+        metrics["prompt_eval_ms"] = (metrics["prompt_eval_ms"] + [round(float(usage["prompt_ms"]), 1)])[-200:]
+    metrics["total_ms"] = (metrics["total_ms"] + [round(elapsed * 1000, 1)])[-200:]
     log.info(
-        "chat id=%s joueur=%s sources=%s %.2fs prompt_tokens=%s completion_tokens=%s",
+        "chat id=%s session=%s epoch=%s tours=%s joueur=%s sources=%s slot=%s résumé=%s "
+        "prompt=%s cached=%s prompt_ms=%s total=%.2fs",
         request_id or "-",
-        player_name,
-        len(hits),
-        elapsed,
-        usage.get("prompt_tokens"),
-        usage.get("completion_tokens"),
+        __import__("hashlib").sha1(session.session_id.encode("utf-8")).hexdigest()[:8],
+        session.epoch, len(session.turns), player_name, len(hits),
+        state.cfg.llm_main_slot, bool(session.rolling_summary),
+        prompt_tokens, cached, usage.get("prompt_ms"), elapsed,
     )
 
 

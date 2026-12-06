@@ -32,6 +32,14 @@ def _env_float(name: str, default: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+def _env_optional_int(name: str) -> int | None:
+    raw = os.environ.get(name, "")
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class Config:
     port: int
@@ -55,6 +63,9 @@ class Config:
     tz_name: str
     query_expansion: bool
     rerank: bool
+    sessions_db: Path
+    llm_main_slot: int | None
+    llm_aux_slot: int | None
 
 
 def load_config() -> Config:
@@ -72,7 +83,11 @@ def load_config() -> Config:
         rag_k=_env_int("RAG_K", 8, 0, 40),
         bones_url=_env_str("BONES_URL", "").rstrip("/"),
         bones_timeout_s=_env_float("BONES_TIMEOUT_S", 5.0, 0.5, 60.0),
-        session_ttl_minutes=_env_int("SESSION_TTL_MINUTES", 45, 1, 720),
+        # TTL 7 jours glissants : une conversation de jeu reprise le lendemain doit survivre.
+        session_ttl_minutes=_env_int("SESSION_TTL_MINUTES", 10080, 1, 43200),
+        sessions_db=Path(_env_str("SESSIONS_DB", "/data/sessions/sessions.sqlite")),
+        llm_main_slot=_env_optional_int("LLM_MAIN_SLOT"),
+        llm_aux_slot=_env_optional_int("LLM_AUX_SLOT"),
         max_query_chars=_env_int("MAX_QUERY_CHARS", 500, 50, 4000),
         corpus_dir=Path(_env_str("CORPUS_DIR", str(PROJECT_ROOT / "corpus" / "doc_fr"))),
         index_path=Path(_env_str("INDEX_PATH", str(PROJECT_ROOT / "index" / "rag.sqlite"))),

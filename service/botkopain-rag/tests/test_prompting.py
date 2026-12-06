@@ -1,4 +1,4 @@
-"""Tests d'assemblage du prompt : persona stable, budgets, suite d'outils."""
+"""Tests d'assemblage du prompt : enveloppe de tour, sources, outils, expansion/rerank."""
 
 import unittest
 
@@ -10,55 +10,62 @@ def _hit(i: int) -> Hit:
     return Hit(source=f"doc{i}.md", title=f"doc{i}", section="Sec", score=0.5, text="contenu " + str(i))
 
 
-class PromptingTests(unittest.TestCase):
-    def test_context_block_contains_essentials(self):
-        block = prompting.build_context_block(
-            [_hit(1)], "Pivert", "lundi 1 janvier 2026, 10:00 (Europe/Paris)", ["[Conversations précédentes: x]"]
+class TurnEnvelopeTests(unittest.TestCase):
+    def test_envelope_structure(self):
+        turn = prompting.build_turn_messages(
+            "Pivert", "dimanche 6 décembre 2026, 10:42 (Europe/Paris)", [_hit(1)], "comment spawn ?"
         )
-        self.assertIn("Joueur qui te parle : Pivert.", block)
-        self.assertIn("Date et heure actuelles", block)
-        self.assertIn("[1] (doc1.md — Sec)", block)
-        self.assertIn("[Conversations précédentes: x]", block)
-        self.assertTrue(block.startswith("[CONTEXTE"))
-        self.assertTrue(block.endswith("[/CONTEXTE]"))
+        self.assertEqual(len(turn), 1)
+        content = turn[0]["content"]
+        self.assertTrue(content.startswith("[TOUR_DE_CONVERSATION]"))
+        self.assertIn("Joueur : Pivert", content)
+        self.assertIn("Date/heure : dimanche 6 décembre 2026, 10:42 (Europe/Paris)", content)
+        self.assertIn("[SOURCES_JEU_POUR_CE_TOUR]", content)
+        self.assertIn("[Source 1 — doc1.md / Sec]", content)
+        self.assertIn("[QUESTION_DU_JOUEUR]\ncomment spawn ?\n[FIN_DU_TOUR]", content)
 
-    def test_context_block_miss(self):
-        block = prompting.build_context_block([], "Pivert", "maintenant", [])
+    def test_sources_miss(self):
+        block = prompting.build_sources_block([])
         self.assertIn("Aucun extrait documentaire pertinent", block)
 
-    def test_context_budget_capped(self):
-        hits = [_hit(i) for i in range(20)]
-        hits = [Hit(source=h.source, title=h.title, section="", score=1.0, text="x" * 2500) for h in hits]
-        block = prompting.build_context_block(hits, "Pivert", "t", [])
-        self.assertLessEqual(len(block), prompting.MAX_CONTEXT_CHARS + 800)
-        block_detail = prompting.build_context_block(
-            hits, "Pivert", "t", [], max_chars=prompting.MAX_CONTEXT_CHARS_DETAIL
-        )
-        self.assertLessEqual(len(block_detail), prompting.MAX_CONTEXT_CHARS_DETAIL + 800)
+    def test_sources_budget_capped(self):
+        hits = [Hit(source=f"d{i}.md", title="t", section="", score=1.0, text="x" * 2500) for i in range(20)]
+        block = prompting.build_sources_block(hits)
+        self.assertLessEqual(len(block), prompting.MAX_SOURCES_CHARS + 800)
+        block_detail = prompting.build_sources_block(hits, max_chars=prompting.MAX_SOURCES_CHARS_DETAIL)
         self.assertGreater(len(block_detail), len(block))
 
-    def test_messages_persona_first(self):
-        persona = "PERSONA FIXE"
-        msgs = prompting.build_messages(
-            persona, "CTX", [{"role": "user", "content": "salut"}, {"role": "assistant", "content": "yo"}], "question"
-        )
-        self.assertEqual(msgs[0], {"role": "system", "content": persona})
-        self.assertEqual(msgs[-1], {"role": "user", "content": "question"})
-        self.assertEqual([m["role"] for m in msgs], ["system", "system", "user", "assistant", "user"])
+    def test_question_extraction(self):
+        turn = prompting.build_turn_messages("Pivert", "t", [], "où sont mes os ?")
+        self.assertEqual(prompting.turn_question(turn), "où sont mes os ?")
 
-    def test_history_budget(self):
-        history = [{"role": "user", "content": "y" * 2000} for _ in range(6)]
-        msgs = prompting.build_messages("P", "CTX", history, "q")
-        history_kept = msgs[2:-1]
-        self.assertLessEqual(len(history_kept), 3)
-        self.assertLessEqual(
-            sum(len(m["content"]) for m in history_kept), prompting.MAX_HISTORY_CHARS + 2000
-        )
+    def test_query_truncated(self):
+        turn = prompting.build_turn_messages("Pivert", "t", [], "q" * 900)
+        self.assertIn("q" * prompting.MAX_QUERY_CHARS, turn[0]["content"])
+        self.assertNotIn("q" * (prompting.MAX_QUERY_CHARS + 10), turn[0]["content"])
 
-    def test_tool_followup_mentions_result(self):
+
+class ToolFollowupTests(unittest.TestCase):
+    def test_followup_is_a_message(self):
         followup = prompting.build_tool_followup("search_death_coordinates", "Pivert: x=1,y=2")
-        self.assertIn("search_death_coordinates", followup)
-        self.assertIn("x=1,y=2", followup)
+        self.assertEqual(followup["role"], "user")
+        self.assertIn("search_death_coordinates", followup["content"])
+        self.assertIn("x=1,y=2", followup["content"])
+
+
+class CompactionTests(unittest.TestCase):
+    def test_compaction_messages_merge_old_summary(self):
+        msgs = prompting.build_compaction_messages("ancien résumé", "joueur: salut\nbot: bonjour")
+        self.assertIn("Résumé cumulatif existant :\nancien résumé", msgs[1]["content"])
+        self.assertIn("joueur: salut", msgs[1]["content"])
+        self.assertIn("N'invente aucun fait de jeu", msgs[0]["content"])
+
+    def test_format_turns_text(self):
+        turn = prompting.build_turn_messages("Pivert", "t", [], "ma question ?")
+        turn.append({"role": "assistant", "content": "ma réponse"})
+        text = prompting.format_turns_text([turn])
+        self.assertIn("joueur: ma question ?", text)
+        self.assertIn("bot: ma réponse", text)
 
 
 class ExpansionTests(unittest.TestCase):

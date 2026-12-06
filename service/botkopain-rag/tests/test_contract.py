@@ -82,6 +82,34 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["status"], "ok")
 
+    def test_conversation_memory(self):
+        """Acceptation oracle : la mémoire conversationnelle doit être réellement utilisée."""
+        sid = "test-suite:memoire"
+        _call("/v1/session/reset", {"session_id": sid})
+        _call(
+            "/v1/chat",
+            {
+                "request_id": "mem1",
+                "session_id": sid,
+                "player_name": "Pivert",
+                "query": "retiens ce mot secret : GRENADINE",
+                "detail": False,
+            },
+        )
+        status, body = _call(
+            "/v1/chat",
+            {
+                "request_id": "mem2",
+                "session_id": sid,
+                "player_name": "Pivert",
+                "query": "quel était le mot secret ?",
+                "detail": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("GRENADINE", body["result"], f"mémoire perdue : {body['result']}")
+        self.assertNotIn("pas de mémoire", body["result"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

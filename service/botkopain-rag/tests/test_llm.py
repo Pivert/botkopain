@@ -1,4 +1,4 @@
-"""Tests du client LLM : extraction du contenu visible et charge utile."""
+"""Tests du client LLM : extraction contenu/usage, charge utile cache et slots."""
 
 import unittest
 
@@ -26,19 +26,44 @@ class LlmExtractionTests(unittest.TestCase):
         self.assertEqual(extract_content({}), "")
         self.assertEqual(extract_content({"choices": []}), "")
 
-    def test_extract_usage(self):
-        usage = extract_usage({"usage": {"prompt_tokens": 10, "completion_tokens": 5}})
-        self.assertEqual(usage, {"prompt_tokens": 10, "completion_tokens": 5})
-        self.assertEqual(extract_usage({}), {})
+    def test_extract_usage_cache_details(self):
+        payload = {
+            "usage": {
+                "prompt_tokens": 120,
+                "completion_tokens": 5,
+                "prompt_tokens_details": {"cached_tokens": 100},
+            },
+            "timings": {"prompt_ms": 30.5},
+        }
+        self.assertEqual(
+            extract_usage(payload),
+            {"prompt_tokens": 120, "completion_tokens": 5, "cached_tokens": 100, "prompt_ms": 30.5},
+        )
+
+    def test_extract_usage_distinguishes_absent_from_zero(self):
+        # Champ absent (proxy) → None ; zéro réel → 0
+        self.assertIsNone(extract_usage({"usage": {"prompt_tokens": 10}})["cached_tokens"])
+        self.assertEqual(
+            extract_usage({"usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}}})[
+                "cached_tokens"
+            ],
+            0,
+        )
 
 
 class PayloadTests(unittest.TestCase):
-    def test_thinking_disabled_by_default(self):
+    def test_cache_prompt_and_thinking(self):
         client = LlmClient(load_config())
         payload = client.build_payload([{"role": "user", "content": "salut"}], max_tokens=42)
         self.assertEqual(payload["max_tokens"], 42)
+        self.assertTrue(payload["cache_prompt"])
         self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
-        self.assertEqual(payload["model"], load_config().llm_model)
+        self.assertNotIn("id_slot", payload)  # aucun slot par défaut (serveur --parallel 1)
+
+    def test_slot_affinity(self):
+        client = LlmClient(load_config())
+        payload = client.build_payload([{"role": "user", "content": "x"}], slot=2)
+        self.assertEqual(payload["id_slot"], 2)
 
 
 if __name__ == "__main__":
