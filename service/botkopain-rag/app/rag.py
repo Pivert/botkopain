@@ -152,9 +152,22 @@ class RagIndex:
         self.db_path = str(db_path)
         self._db = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._has_vectors = self._count_table(self.VEC_TABLE) is not None
+        self._vectors_loaded = self._load_vec_extension()
+        self._has_vectors = self._vectors_loaded and self._count_table(self.VEC_TABLE) is not None
         self.chunk_count = self._count("chunks")
         self.doc_count = self._count("docs")
+
+    def _load_vec_extension(self) -> bool:
+        """Charge sqlite-vec (vec0) ; sans elle, les tables de vecteurs sont inutilisables."""
+        try:
+            import sqlite_vec
+
+            self._db.enable_load_extension(True)
+            self._db.load_extension(sqlite_vec.loadable_path())
+            self._db.enable_load_extension(False)
+            return True
+        except Exception:  # noqa: BLE001 - repli lexical si l'extension est absente
+            return False
 
     def _count(self, table: str) -> int:
         row = self._db.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()

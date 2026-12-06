@@ -154,6 +154,8 @@ async def status(request: Request) -> dict:
             "files": state.manifest.get("files"),
             "documents": state.manifest.get("documents"),
             "chunks": state.manifest.get("chunks"),
+            "embeddings": state.manifest.get("embeddings", "none"),
+            "hybrid_vectors": bool(state.index and state.index._has_vectors and state.embedder),
         },
         "llm": {
             "base_url": cfg.llm_base_url,
