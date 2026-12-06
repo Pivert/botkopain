@@ -112,6 +112,24 @@ Moteur **100 % Lua** (déterministe, actif même si le service IA est en panne) 
   gestion des bans reste celle de xban2 : `/xban`, `/xunban`).
 - **Commandes** (`bkadmin`) : `/bkgstatus [joueur]`, `/bkgpardon <joueur>`
   (remise à zéro + levée du ban xban2). Tout est journalisé.
+- **Logging logfmt pour les statistiques** : chaque événement est une ligne
+  `[BotKopain] ts=… component=antigrief event=… cle=valeur …` — parsable par
+  Loki avec le parser natif `| logfmt`. Événements : `violation` (tapage),
+  `take` (prélèvement de coffre étranger), `incident`, `warn`, `ban`, `pardon`,
+  `start`. `/bkgstats` affiche les mêmes agrégats en jeu (persistants).
+  Exemples de stats LogQL (filtre sur le flux du serveur de jeu) :
+
+  ```
+  # incidents par type sur 7 j (Grafana : sum by (type) (count_over_time(...)))
+  {job="minetest/luantiserver"} |~ "component=antigrief" | logfmt | event="incident"
+
+  # top des prélèvements de coffres étrangers sur 24 h
+  … | logfmt | event="take" | line_format "{{.player}}"
+
+  # bans effectués sur 30 j
+  … | logfmt | event="ban" | line_format "{{.player}} {{.duration}}s"
+  ```
+
 - **Réglages** (`minetest.conf`) : `botkopain_grief_hits` (15),
   `botkopain_grief_hits_window` (180 s), `botkopain_grief_chest_pct` (50),
   `botkopain_grief_chest_window` (300 s), `botkopain_grief_chest_min` (4),

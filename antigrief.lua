@@ -21,6 +21,9 @@
 
 local antigrief = {}
 
+-- Journalisation logfmt (statistiques : Loki `| logfmt`) — déclaré AVANT usage.
+local botlog = dofile(minetest.get_modpath(minetest.get_current_modname()) .. "/botlog.lua")
+
 -- ---------------------------------------------------------------------------
 -- Configuration (tout est surchargeable dans minetest.conf)
 -- ---------------------------------------------------------------------------
@@ -52,6 +55,7 @@ local storage = minetest.get_mod_storage()
 local offenders = {}   -- joueur -> {warns, last, hits={n, since}, chest=<clé> -> {taken, total, since}}
 local placed = {}      -- "x,y,z" -> joueur qui a posé le conteneur
 local placed_order = {}
+local stats = {incidents = 0, warnings = 0, bans = 0, pardons = 0, violations = 0, takes = 0, by_type = {}}
 local storage_dirty = false
 
 local function pos_key(pos)
@@ -63,7 +67,7 @@ local function save_state()
         return
     end
     storage_dirty = false
-    storage:set_string("antigrief", minetest.write_json({offenders = offenders, placed = placed, placed_order = placed_order}))
+    storage:set_string("antigrief", minetest.write_json({offenders = offenders, placed = placed, placed_order = placed_order, stats = stats}))
 end
 
 local function schedule_save()
@@ -81,14 +85,18 @@ local function load_state()
         offenders = type(data.offenders) == "table" and data.offenders or {}
         placed = type(data.placed) == "table" and data.placed or {}
         placed_order = type(data.placed_order) == "table" and data.placed_order or {}
+        if type(data.stats) == "table" then
+            stats = data.stats
+            stats.by_type = type(stats.by_type) == "table" and stats.by_type or {}
+        end
     end
 end
 
 -- ---------------------------------------------------------------------------
 -- Helpers (déclarés AVANT usage)
 -- ---------------------------------------------------------------------------
-local function log_action(message)
-    minetest.log("action", "[BotKopain AntiGrief] " .. os.date("!%Y-%m-%dT%H:%M:%SZ") .. " " .. message)
+local function log_event(event, fields)
+    botlog.emit("antigrief", event, fields)
 end
 
 local function now()
@@ -218,10 +226,13 @@ local function incident_impl(name, kind, evidence)
     end
     rec.warns = (rec.warns or 0) + 1
     rec.last = now()
-    log_action(("incident joueur=%s type=%s preuve=%s avertissement=%d"):format(
-        name, kind, trim(evidence, 160), rec.warns))
+    stats.incidents = (stats.incidents or 0) + 1
+    stats.by_type[kind] = (stats.by_type[kind] or 0) + 1
+    log_event("incident", {player = name, type = kind, evidence = trim(evidence, 160), warn = rec.warns})
 
     if rec.warns <= 2 then
+        stats.warnings = (stats.warnings or 0) + 1
+        log_event("warn", {player = name, warn = rec.warns, type = kind})
         warn_message(name, rec.warns)
         schedule_save()
         return
@@ -241,7 +252,8 @@ local function incident_impl(name, kind, evidence)
             minetest.log("error", "[BotKopain AntiGrief] xban2.ban_player en échec: " .. tostring(err or result))
         end
     end
-    log_action(("ban joueur=%s duree=%ds via_xban2=%s"):format(name, BAN_SECONDS, tostring(banned)))
+    stats.bans = (stats.bans or 0) + 1
+    log_event("ban", {player = name, duration = BAN_SECONDS, via_xban2 = tostring(banned), type = kind})
     -- Le kick est de toute façon immédiat (xban2 le fait souvent déjà).
     if minetest.get_player_by_name(name) then
         minetest.kick_player(name,
@@ -272,6 +284,8 @@ local function note_protected_hit_impl(name, pos)
         rec.hits = hits
     end
     hits.n = hits.n + 1
+    stats.violations = (stats.violations or 0) + 1
+    log_event("violation", {player = name, pos = pos_key(pos), window_n = hits.n, window_s = HITS_WINDOW})
     if hits.n >= HITS_LIMIT then
         rec.hits = {n = 0, since = now()}
         antigrief.incident(name, "tapage en zone protégée",
@@ -315,6 +329,9 @@ local function note_chest_take_impl(name, pos, count)
     end
     take.taken = take.taken + count
     rec.chest[key] = take
+    stats.takes = (stats.takes or 0) + 1
+    log_event("take", {player = name, pos = pos_key(pos), owner = owner, source = origin,
+        count = count, taken = take.taken, total = take.total})
 
     if take.total > 0 and take.taken * 100 >= take.total * CHEST_PCT and take.taken >= CHEST_MIN_ITEMS then
         rec.chest[key] = nil
@@ -414,22 +431,60 @@ minetest.register_chatcommand("bkgpardon", {
             local ok, result = pcall(xban.unban_player, param, "BotKopain")
             unbanned = ok and result == true
         end
-        log_action(("pardon demandeur=%s joueur=%s xban_unban=%s"):format(name, param, tostring(unbanned)))
+        stats.pardons = (stats.pardons or 0) + 1
+        log_event("pardon", {player = param, by = name, xban_unban = tostring(unbanned)})
         return true, ("Pardon accordé à %s (état anti-grief remis à zéro, ban xban2 levé : %s)"):format(
             param, unbanned and "oui" or "aucun ban actif")
     end,
 })
 
+-- /bkgstats : agrégats pour les statistiques (mêmes données que les logs logfmt)
+minetest.register_chatcommand("bkgstats", {
+    params = "",
+    description = "Statistiques anti-grief (incidents, avertissements, bans, par type)",
+    privs = {bkadmin = true},
+    func = function(name, _param)
+        local lines = {
+            "📊 Anti-grief — statistiques (depuis l'activation, persistantes) :",
+            (" incidents : %d | avertissements : %d | bans : %d | pardons : %d"):format(
+                stats.incidents or 0, stats.warnings or 0, stats.bans or 0, stats.pardons or 0),
+            (" détections : violations=%d prélèvements=%d"):format(stats.violations or 0, stats.takes or 0),
+        }
+        for kind, count in pairs(stats.by_type or {}) do
+            table.insert(lines, (" • %s : %d incident(s)"):format(kind, count))
+        end
+        local top = {}
+        for player, rec in pairs(offenders) do
+            table.insert(top, {player = player, warns = rec.warns or 0, last = rec.last or 0})
+        end
+        table.sort(top, function(a, b)
+            return a.last > b.last
+        end)
+        if #top > 0 then
+            table.insert(lines, " joueurs suivis :")
+            for i = 1, math.min(#top, 10) do
+                table.insert(lines, (" • %s : %d avertissement(s), dernier %s"):format(
+                    top[i].player, top[i].warns, top[i].last > 0 and os.date("%c", top[i].last) or "jamais"))
+            end
+        end
+        for i = 1, #lines do
+            minetest.chat_send_player(name, lines[i])
+        end
+        return true
+    end,
+})
+
 -- Initialisation (dernier : toutes les déclarations ci-dessus existent)
 load_state()
-log_action(("moteur anti-grief actif : tapage %d/%ds, coffre %d%%/%ds, ban %ds, ignore_owners=%d"):format(
-    HITS_LIMIT, HITS_WINDOW, CHEST_PCT, CHEST_WINDOW, BAN_SECONDS,
-    (function()
-        local n = 0
-        for _ in pairs(IGNORE_OWNERS) do
-            n = n + 1
-        end
-        return n
-    end)()))
+log_event("start", {
+    hits = HITS_LIMIT,
+    hits_window = HITS_WINDOW,
+    chest_pct = CHEST_PCT,
+    chest_window = CHEST_WINDOW,
+    chest_min = CHEST_MIN_ITEMS,
+    warn_expire = WARN_EXPIRE,
+    ban_seconds = BAN_SECONDS,
+    placed_registry = #placed_order,
+})
 
 return antigrief
