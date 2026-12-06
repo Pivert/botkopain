@@ -113,8 +113,8 @@ qu'une requête absurde ne renvoie rien.
 Manifestes dans `k8s/luanti/` du dépôt pivertIaC : `botkopain-rag-deployment.yaml`,
 `botkopain-rag.svc.yaml`, `botkopain-rag-netpol.yaml`, `botkopain-rag-data-pvc.yaml`
 (optionnel). Le mod pointe alors `botkopain_ai_url = http://botkopain-rag:5001`.
-L'image `docker.io/pivert/botkopain-rag:0.1.5` est à construire et pousser
-(`docker buildx build --build-context corpus=…/BotKopain_DocFR -t docker.io/pivert/botkopain-rag:0.1.5 --push .`).
+L'image `docker.io/pivert/botkopain-rag:0.1.6` est à construire et pousser
+(`docker buildx build --build-context corpus=…/BotKopain_DocFR -t docker.io/pivert/botkopain-rag:0.1.6 --push .`).
 
 ## Sécurité
 

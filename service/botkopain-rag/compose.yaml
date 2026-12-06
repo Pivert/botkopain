@@ -21,7 +21,7 @@ services:
       LLM_MODEL: ${LLM_MODEL:-Qwen4-35B-A3B}
       LLM_API_KEY: ${LLM_API_KEY:-}
       BONES_URL: ${BONES_URL:-}
-      SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-45}
+      SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-10080}
       TZ: Europe/Paris
     restart: unless-stopped
     read_only: true

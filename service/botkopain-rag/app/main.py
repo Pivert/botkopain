@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from . import VERSION, formatting, messages, prompting, tools
+from . import VERSION, formatting, messages, prompting, sessions, tools
 from .config import Config, load_config
 from .embed import try_create as try_create_embedder
 from .llm import LlmBusy, LlmClient, LlmError
