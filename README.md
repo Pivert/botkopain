@@ -99,6 +99,25 @@ Parlez simplement dans le chat - BotKopain répond automatiquement si vous êtes
   injectée dans chaque prompt, avec marquage **SPEAKER** (locuteur réel) et **OTHER** (autres
   joueurs) — le bot ne se laisse pas usurquer par un joueur qui parlerait au nom d'un autre.
 
+## 🛡 Anti-grief (2 avertissements, puis ban 2 h)
+
+Moteur **100 % Lua** (déterministe, actif même si le service IA est en panne) :
+
+- **Tapage en zone protégée** : ≥ 15 gestes interdits / 3 min = incident.
+- **Vidage de coffre d'autrui** : ≥ 50 % du contenu d'un coffre qui n'est pas le
+  tien en 5 min (plancher 4 objets) = incident. Propriété du coffre en cascade :
+  métadonnée `owner` → owner de l'area → registre de pose. Coffre communal = jamais.
+- **Sanction** : avertissement 1/2 puis 2/2 (privés, effacés après 24 h calmes) ;
+  3e incident = **ban 2 h via xban2** (`xban.ban_player` avec échéance — la
+  gestion des bans reste celle de xban2 : `/xban`, `/xunban`).
+- **Commandes** (`bkadmin`) : `/bkgstatus [joueur]`, `/bkgpardon <joueur>`
+  (remise à zéro + levée du ban xban2). Tout est journalisé.
+- **Réglages** (`minetest.conf`) : `botkopain_grief_hits` (15),
+  `botkopain_grief_hits_window` (180 s), `botkopain_grief_chest_pct` (50),
+  `botkopain_grief_chest_window` (300 s), `botkopain_grief_chest_min` (4),
+  `botkopain_grief_warn_expire` (86400 s), `botkopain_grief_ban_seconds` (7200),
+  `botkopain_grief_ignore_owners` (coffres communs : liste de propriétaires à ignorer).
+
 ## 🚨 Dépannage
 
 1. **« API HTTP non disponible »** : `secure.http_mods = botkopain` dans `minetest.conf`, redémarrage complet de Luanti.

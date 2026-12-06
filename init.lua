@@ -74,6 +74,9 @@ local function save_greeting_tracker()
     storage:set_string("greeting_tracker", minetest.write_json(greeting_tracker))
 end
 
+-- Chargement du moteur anti-grief (détection Lua déterministe, sanctions via xban2)
+local antigrief = dofile(minetest.get_modpath("botkopain") .. "/antigrief.lua")
+
 -- Ambiance du salon : les messages sans mention sont mémorisés (tampon) et
 -- injectés dans l'enveloppe du prochain tour — observation sans appel LLM.
 -- (déclaré AVANT les fonctions qui l'utilisent : en Lua, un local n'existe pas
