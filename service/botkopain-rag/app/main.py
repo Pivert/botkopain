@@ -177,6 +177,12 @@ async def lifespan(app: FastAPI):
         knowledge = KnowledgeStore(sessions_db.parent / "knowledge.sqlite")
     except sqlite3.Error as exc:  # pragma: no cover - jamais bloquant
         log.warning("base de connaissances indisponible : %s", exc)
+    mailbox = None
+    try:
+        mailbox = MailboxStore(sessions_db.parent / "mailbox.sqlite")
+        tools.set_mailbox_store(mailbox)
+    except sqlite3.Error as exc:  # pragma: no cover - jamais bloquant
+        log.warning("boîte à messages indisponible : %s", exc)
     llm_client = LlmClient(cfg)
     state = AppState(
         cfg=cfg,
@@ -554,11 +560,10 @@ async def _handle_chat(
             if formatting.promises_action_success(reply):
                 # Filet de sécurité : jamais d'annonce de succès pour une action area.
                 reply = messages.ACTION_PENDING
-        elif tool_call and tool_call["name"] == tools.TOOL_SEARCH_LOKI and not is_bkadmin:
-            # Outil Loki réservé aux admins (is_bkadmin authentifié) : ni offert ni
-            # exécuté pour quiconque d'autre, quel que soit le pseudo ou le texte.
-            reply = messages.LOKI_ADMIN_ONLY
         elif tool_call:
+            # Outils exécutés côté service (morts, logs du jeu, messages) —
+            # portée privacy des logs figée dans loki.py : jeu UMM uniquement,
+            # lignes nominatives, CHAT toujours exclus, IP masquées hors admin.
             # Tour d'outil append-only : réponse brute, résultat, relance, réponse finale.
             ctx = tools.ToolContext(
                 player=player_name,

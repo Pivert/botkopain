@@ -5,7 +5,8 @@ Aucun LogQL libre : la requête est CONSTRUITE côté service à partir d'une al
 max 1440) et un `filter` (terme texte échappé, jamais du code de requête).
 
 Garde-fous :
-- réservé aux admins (contrôlé par `authenticated_speaker.is_bkadmin` dans tools.py) ;
+- ouvert à TOUS les joueurs, mais portée privacy figée : jeu UMM uniquement,
+  lignes nominatives (joueur ou connexions), CHAT toujours exclus ;
 - limite 100 lignes / ~20000 caractères, timeout 5-10 s ;
 - rate-limit 5 requêtes / 10 min par joueur ;
 - redaction : les IP COMPLÈTES ne sortent jamais dans une session publique

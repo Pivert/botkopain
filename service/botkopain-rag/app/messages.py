@@ -9,7 +9,7 @@ SESSION_RESET_OK = "Historique de conversation effacé."
 # Actions de zone : le service ne les exécute JAMAIS, il les transmet au jeu.
 ACTION_PENDING = "Demande transmise au jeu ; le résultat sera annoncé par le jeu."
 
-# Outil Loki (journaux) — réservé aux administrateurs (authenticated_speaker.is_bkadmin).
+# Outil Loki (journaux du jeu) — ouvert à tous, IP complètes seulement privé+admin.
 LOKI_ADMIN_ONLY = "La consultation des journaux est réservée aux administrateurs du jeu."
 LOKI_RATE_LIMITED = "Trop de consultations de journaux pour l'instant, réessaie dans quelques minutes."
 LOKI_UNAVAILABLE = "Le service de journaux est indisponible pour l'instant."
