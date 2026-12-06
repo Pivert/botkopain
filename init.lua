@@ -68,6 +68,26 @@ local function save_greeting_tracker()
     storage:set_string("greeting_tracker", minetest.write_json(greeting_tracker))
 end
 
+-- Ambiance du salon : les messages sans mention sont mémorisés (tampon) et
+-- injectés dans l'enveloppe du prochain tour — observation sans appel LLM.
+-- (déclaré AVANT les fonctions qui l'utilisent : en Lua, un local n'existe pas
+--  avant sa déclaration — un appel anticipé devient un global nil = crash serveur)
+local ROOM_BUFFER_MAX = 15
+local room_buffer = {}
+
+local function note_room_message(name, message)
+    table.insert(room_buffer, (name .. ": " .. message):sub(1, 220))
+    while #room_buffer > ROOM_BUFFER_MAX do
+        table.remove(room_buffer, 1)
+    end
+end
+
+local function drain_room_messages()
+    local drained = room_buffer
+    room_buffer = {}
+    return drained
+end
+
 -- Fonction pour obtenir la liste des joueurs connectés (nécessaire pour les fonctions suivantes)
 local function get_connected_players()
     local players = minetest.get_connected_players()
@@ -109,14 +129,21 @@ local function respond_to_mention(player_name, message)
     end
 
     -- Traiter comme une question normale (fil de salon partagé en multi-joueurs)
-    local player_info = get_connected_players()
-    local is_public = player_info.count > 1
-    botkopain_ai.ask(player_name, clean_message, nil, function(reply)
-        minetest.chat_send_all("<"..bot_name.."> "..reply)
-    end, {
-        is_public = is_public,
-        room_messages = is_public and drain_room_messages() or nil
-    })
+    -- Garde anti-crash : une erreur Lua ici ne doit jamais tuer le serveur.
+    local ok, err = pcall(function()
+        local player_info = get_connected_players()
+        local is_public = player_info.count > 1
+        botkopain_ai.ask(player_name, clean_message, nil, function(reply)
+            minetest.chat_send_all("<"..bot_name.."> "..reply)
+        end, {
+            is_public = is_public,
+            room_messages = is_public and drain_room_messages() or nil
+        })
+    end)
+    if not ok then
+        minetest.log("error", "[BotKopain] Erreur interne (protégée) : " .. tostring(err))
+        minetest.chat_send_all("<"..bot_name.."> Je suis momentanément indisponible, réessaie dans un instant.")
+    end
 end
 
 -- Salutations françaises reconnues
@@ -170,24 +197,6 @@ local function generate_greeting(player_name, time_of_day)
     end
 
     return greeting .. " " .. player_name .. " ! 😊"
-end
-
--- Ambiance du salon : les messages sans mention sont mémorisés (tampon) et
--- injectés dans l'enveloppe du prochain tour — observation sans appel LLM.
-local ROOM_BUFFER_MAX = 15
-local room_buffer = {}
-
-local function note_room_message(name, message)
-    table.insert(room_buffer, (name .. ": " .. message):sub(1, 220))
-    while #room_buffer > ROOM_BUFFER_MAX do
-        table.remove(room_buffer, 1)
-    end
-end
-
-local function drain_room_messages()
-    local drained = room_buffer
-    room_buffer = {}
-    return drained
 end
 
 -- Session publique active
