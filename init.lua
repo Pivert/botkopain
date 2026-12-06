@@ -615,6 +615,51 @@ minetest.register_chatcommand("bkstatus", {
     end,
 })
 
+-- Commandes d'administration de l'évolution du bot (privilège bkadmin)
+minetest.register_privilege("bkadmin", {
+    description = "Administrer BotKopain : trous de connaissances et ajouts au vol",
+    give_to_singleplayer = true,
+})
+
+-- /bkmissing : liste les questions auxquelles le bot n'a pas su répondre
+minetest.register_chatcommand("bkmissing", {
+    params = "",
+    description = "Lister les questions sans réponse satisfaisante (BotKopain)",
+    privs = {bkadmin = true},
+    func = function(name)
+        botkopain_ai.fetch_missing(function(lines)
+            for line in lines:gmatch("[^\n]+") do
+                minetest.chat_send_player(name, line)
+            end
+        end)
+        return true
+    end,
+})
+
+-- /bkremember <texte|url> : ajoute une connaissance au vol (une URL est compilée)
+minetest.register_chatcommand("bkremember", {
+    params = "<texte | url>",
+    description = "Enseigner une connaissance à BotKopain (texte ou URL à compiler)",
+    privs = {bkadmin = true},
+    func = function(name, param)
+        if not param or param == "" then
+            return false, "Usage: /bkremember <texte à retenir | url à compiler>"
+        end
+        param = param:trim()
+        local payload
+        if param:lower():match("^https?://") then
+            payload = {url = param}
+            minetest.chat_send_player(name, "🌐 Compilation de la page en cours...")
+        else
+            payload = {text = param}
+        end
+        botkopain_ai.add_knowledge(name, payload, function(ok, message)
+            minetest.chat_send_player(name, (ok and "✅ " or "❌ ") .. message)
+        end)
+        return true
+    end,
+})
+
 -- Commande pour effacer l'historique d'un joueur
 minetest.register_chatcommand("bkclear", {
     params = "[player_name]",

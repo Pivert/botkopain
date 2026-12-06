@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -16,7 +17,9 @@ from fastapi.responses import JSONResponse
 
 from . import VERSION, formatting, messages, prompting, sessions, tools
 from .config import Config, load_config
+from .rag import Hit, RagIndex
 from .embed import try_create as try_create_embedder
+from .knowledge import KnowledgeStore, is_unsatisfactory as knowledge_is_unsatisfactory
 from .llm import LlmBusy, LlmClient, LlmError
 from .rag import RagIndex
 from .sessions import Session, SessionStore, sanitize_player_name
@@ -41,6 +44,7 @@ class AppState:
     llm: LlmClient
     store: SessionStore
     manifest: dict
+    knowledge: object | None = None
     embedder: object | None = None
     started_at: float = field(default_factory=time.time)
     compacting: set[str] = field(default_factory=set)
@@ -160,6 +164,11 @@ async def lifespan(app: FastAPI):
     if not _writable_dir(sessions_db.parent):
         sessions_db = Path("/tmp") / "botkopain-sessions" / "sessions.sqlite"
         log.warning("SESSIONS_DB inaccessible, repli volatile sur %s", sessions_db)
+    knowledge = None
+    try:
+        knowledge = KnowledgeStore(sessions_db.parent / "knowledge.sqlite")
+    except sqlite3.Error as exc:  # pragma: no cover - jamais bloquant
+        log.warning("base de connaissances indisponible : %s", exc)
     state = AppState(
         cfg=cfg,
         index=index,
@@ -167,6 +176,7 @@ async def lifespan(app: FastAPI):
         llm=LlmClient(cfg),
         store=SessionStore(cfg.session_ttl_minutes, db_path=sessions_db),
         manifest=manifest,
+        knowledge=knowledge,
         embedder=try_create_embedder(),
     )
     if index_error:
@@ -233,6 +243,65 @@ async def status(request: Request) -> dict:
         "cache": state.cache_status(),
         "uptime_s": int(time.time() - state.started_at),
     }
+
+
+@app.get("/v1/missing")
+async def list_missing(request: Request, limit: int = 50) -> JSONResponse:
+    """Trous de connaissances (commande /bkmissing) — réservé aux admins côté Lua."""
+    state: AppState = request.app.state.bot
+    if state.knowledge is None:
+        return JSONResponse(status_code=503, content={"status": "error", "detail": "base indisponible"})
+    items = state.knowledge.list_missing(limit=max(1, min(limit, 200)))
+    return JSONResponse(
+        content={
+            "status": "ok",
+            "missing": [
+                {
+                    "id": item.id,
+                    "question": item.question,
+                    "reason": item.reason,
+                    "count": item.count,
+                    "first_seen": item.first_seen,
+                    "last_seen": item.last_seen,
+                }
+                for item in items
+            ],
+        }
+    )
+
+
+@app.post("/v1/knowledge")
+async def add_knowledge(request: Request) -> JSONResponse:
+    """Ajoute une connaissance au vol (/bkremember) : texte ou URL à compiler."""
+    state: AppState = request.app.state.bot
+    if state.knowledge is None:
+        return JSONResponse(status_code=503, content={"status": "error", "detail": "base indisponible"})
+    body = await request.body()
+    if len(body) > MAX_BODY_BYTES * 4:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "corps trop volumineux"})
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "JSON invalide"})
+    if not isinstance(payload, dict):
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "JSON invalide"})
+    author = sessions.sanitize_player_name(payload.get("author", ""))
+    text = payload.get("text")
+    url = payload.get("url")
+    if isinstance(url, str) and url.strip():
+        result = state.knowledge.add_url(url.strip(), author)
+        if result is None:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "detail": "URL illisible ou injoignable"},
+            )
+        return JSONResponse(content={"status": "ok", "compiled": result})
+    if isinstance(text, str) and text.strip():
+        item_id = state.knowledge.add_text(text, author)
+        if item_id is None:
+            return JSONResponse(status_code=400, content={"status": "error", "detail": "texte vide"})
+        return JSONResponse(content={"status": "ok", "id": item_id, "chars": len(text)})
+    return JSONResponse(status_code=400, content={"status": "error", "detail": "texte ou url requis"})
 
 
 @app.post("/v1/session/reset")
@@ -311,6 +380,13 @@ async def _handle_chat(
     max_len = 2000 if detail else 1000
     started = time.time()
 
+    # 0) Évolution : réaction du joueur sur la réponse précédente (« faux » → trou)
+    if state.knowledge is not None and session.turns:
+        previous_question = prompting.turn_question(session.turns[-1])
+        verdict = state.knowledge.note_feedback(previous_question, query)
+        if verdict == "negative":
+            log.info("retour joueur négatif → missing_knowledge: %r", previous_question[:80])
+
     # 1) Expansion de requête (synonymie) — slot auxiliaire : ne doit pas écraser le
     #    cache de préfixe de la conversation (voir arbitrage cache KV).
     query_expanded = query
@@ -339,9 +415,25 @@ async def _handle_chat(
         except LlmError as exc:
             log.info("rerank indisponible, ordre BM25 conservé (%s)", exc)
     hits = pool[:final_k]
+
+    # 3bis) Connaissances ajoutées au vol (/bkremember) : toujours prioritaires
+    if state.knowledge is not None:
+        for item in state.knowledge.search(query, k=2):
+            hits = [
+                Hit(
+                    source=f"connaissance (ajoutée par {item['author']} — {item['source']})",
+                    title=item["title"],
+                    section="",
+                    score=1.0,
+                    text=item["text"],
+                )
+            ] + hits
+
     if not hits:
         # Boucle de rétroaction : les questions sans extrait révèlent les trous du corpus.
         log.warning("aucun extrait documentaire pour: %r (joueur=%s)", query, player_name)
+        if state.knowledge is not None:
+            state.knowledge.register_missing(query, "aucun extrait documentaire")
 
     # 4) Le tour = enveloppe user figée (date, sources, ambiance du salon, question)
     turn = prompting.build_turn_messages(
@@ -392,6 +484,10 @@ async def _handle_chat(
     if not sessions.is_greeting(query):
         session.commit_turn(turn)
         state.store.commit(session)
+    # Évolution : « je ne sais pas » = trou de connaissance auto-détecté
+    if state.knowledge is not None and (not hits or knowledge_is_unsatisfactory(reply)):
+        reason = "aucun extrait documentaire" if not hits else "réponse insatisfaisante (je ne sais pas)"
+        state.knowledge.register_missing(query, reason)
     _schedule_compaction(state, session)
     _record_turn(state, session, request_id, player_name, usage, time.time() - started, hits)
     status_text = "ok" if reply != messages.FALLBACK_EMPTY else "degraded"

@@ -208,4 +208,76 @@ function ai.fetch_status(callback)
     end)
 end
 
+-- Récupère les trous de connaissances (admin) — callback(lignes_texte)
+function ai.fetch_missing(callback)
+    if not http_api then
+        callback("❌ Service IA: API HTTP indisponible")
+        return
+    end
+    http_api.fetch({
+        url = SERVICE_URL .. "/v1/missing",
+        method = "GET",
+        timeout = 8
+    }, function(result)
+        local lines = {}
+        if result and result.succeeded and result.code == 200 and result.data then
+            local ok, body = pcall(minetest.parse_json, result.data)
+            if ok and type(body) == "table" and type(body.missing) == "table" then
+                if #body.missing == 0 then
+                    table.insert(lines, "✅ Aucun trou de connaissance signalé")
+                else
+                    table.insert(lines, "📚 Trous de connaissances (" .. #body.missing .. ") :")
+                    for i, item in ipairs(body.missing) do
+                        table.insert(lines, string.format(" %d. [%dx] %s (%s)",
+                            i, item.count or 1, (item.question or "?"):sub(1, 80), item.reason or "?"))
+                    end
+                    table.insert(lines, "💡 Complétez avec /bkremember <texte|url>")
+                end
+            else
+                table.insert(lines, "❌ Réponse illisible du service")
+            end
+        else
+            table.insert(lines, "❌ Service IA injoignable")
+        end
+        callback(table.concat(lines, "\n"))
+    end)
+end
+
+-- Ajoute une connaissance au vol (admin) : texte ou URL à compiler
+function ai.add_knowledge(author, payload, callback)
+    if not http_api then
+        callback(false, "API HTTP indisponible")
+        return
+    end
+    payload.author = author
+    http_api.fetch({
+        url = SERVICE_URL .. "/v1/knowledge",
+        method = "POST",
+        data = minetest.write_json(payload),
+        extra_headers = {"Content-Type: application/json"},
+        timeout = 20
+    }, function(result)
+        if result and result.succeeded and result.code == 200 and result.data then
+            local ok, body = pcall(minetest.parse_json, result.data)
+            if ok and type(body) == "table" and body.status == "ok" then
+                if body.compiled then
+                    callback(true, string.format("Page compilée : %s (%d caractères)",
+                        tostring(body.compiled.title), tonumber(body.compiled.chars) or 0))
+                else
+                    callback(true, "Connaissance enregistrée (" .. tostring(body.chars or "?") .. " caractères)")
+                end
+                return
+            end
+        end
+        local detail = ""
+        if result and result.data then
+            local ok, body = pcall(minetest.parse_json, result.data)
+            if ok and type(body) == "table" and body.detail then
+                detail = " - " .. tostring(body.detail)
+            end
+        end
+        callback(false, "Échec de l'enregistrement" .. detail)
+    end)
+end
+
 return ai

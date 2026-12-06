@@ -159,6 +159,72 @@ class ContractTests(unittest.TestCase):
             f"ambiance ignorée : {body['result']}",
         )
 
+    def _missing_questions(self) -> list[str]:
+        _status, body = _call("/v1/missing")
+        return [item["question"] for item in body.get("missing", [])]
+
+    def test_missing_self_detected(self):
+        """Évolution : une question sans réponse doit atterrir dans /v1/missing."""
+        question = "comment activer le mode licorne violet du serveur ?"
+        _call(
+            "/v1/chat",
+            {
+                "request_id": "miss1",
+                "session_id": "test-suite:evolution",
+                "player_name": "Pivert",
+                "query": question,
+                "detail": False,
+            },
+        )
+        self.assertTrue(
+            any(question[:40] in q for q in self._missing_questions()),
+            f"trou non détecté : {self._missing_questions()}",
+        )
+
+    def test_missing_from_user_feedback(self):
+        """Évolution : un retour négatif du joueur signale la question précédente."""
+        sid = "test-suite:evolution"
+        _call("/v1/session/reset", {"session_id": sid})
+        question = "quel est le meilleur serveur de la galaxie selon la doc ?"
+        _call(
+            "/v1/chat",
+            {"request_id": "fb1", "session_id": sid, "player_name": "Pivert", "query": question, "detail": False},
+        )
+        _call(
+            "/v1/chat",
+            {"request_id": "fb2", "session_id": sid, "player_name": "Pivert", "query": "non, c'est faux ça !", "detail": False},
+        )
+        self.assertTrue(
+            any(question[:40] in q for q in self._missing_questions()),
+            f"retour joueur ignoré : {self._missing_questions()}",
+        )
+
+    def test_bkremember_answered_after(self):
+        """Évolution : une connaissance enseignée au vol doit être utilisable ensuite."""
+        sid = "test-suite:evolution"
+        _call("/v1/session/reset", {"session_id": sid})
+        status, body = _call(
+            "/v1/knowledge",
+            {
+                "author": "Pivert",
+                "text": "Le code de la porte des toilettes du spawn est 1234.",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+        status, body = _call(
+            "/v1/chat",
+            {
+                "request_id": "know1",
+                "session_id": sid,
+                "player_name": "Kitty",
+                "query": "quel est le code de la porte des toilettes ?",
+                "detail": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("1234", body["result"], f"connaissance ignorée : {body['result']}")
+
 
 if __name__ == "__main__":
     unittest.main()
