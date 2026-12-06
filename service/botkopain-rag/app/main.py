@@ -22,6 +22,7 @@ from .rag import Hit, RagIndex
 from .embed import try_create as try_create_embedder
 from .knowledge import KnowledgeStore, is_unsatisfactory as knowledge_is_unsatisfactory
 from .llm import LlmBusy, LlmClient, LlmError
+from .mailbox import MailboxStore
 from .loki import RateLimiter
 from .profiles import ProfileExtractor, select_relevant_items
 from .rag import RagIndex
@@ -48,6 +49,7 @@ class AppState:
     store: SessionStore
     manifest: dict
     knowledge: object | None = None
+    mailbox: object | None = None
     embedder: object | None = None
     profile_jobs: object | None = None
     loki_limiter: object | None = None
@@ -184,6 +186,7 @@ async def lifespan(app: FastAPI):
         store=SessionStore(cfg.session_ttl_minutes, db_path=sessions_db),
         manifest=manifest,
         knowledge=knowledge,
+        mailbox=mailbox,
         embedder=try_create_embedder(),
         profile_jobs=(
             ProfileExtractor(knowledge, llm_client, cfg.llm_aux_slot) if knowledge is not None else None
@@ -313,6 +316,26 @@ async def add_knowledge(request: Request) -> JSONResponse:
             return JSONResponse(status_code=400, content={"status": "error", "detail": "texte vide"})
         return JSONResponse(content={"status": "ok", "id": item_id, "chars": len(text)})
     return JSONResponse(status_code=400, content={"status": "error", "detail": "texte ou url requis"})
+
+
+@app.post("/v1/messages/claim")
+async def claim_messages(request: Request) -> JSONResponse:
+    """Livraison à la connexion : récupère ET supprime les messages du joueur."""
+    state: AppState = request.app.state.bot
+    if state.mailbox is None:
+        return JSONResponse(status_code=503, content={"status": "error", "detail": "boîte indisponible"})
+    body = await request.body()
+    if len(body) > MAX_BODY_BYTES:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "corps trop volumineux"})
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "JSON invalide"})
+    player = payload.get("player") if isinstance(payload, dict) else None
+    if not isinstance(player, str):
+        return JSONResponse(status_code=400, content={"status": "error", "detail": "player requis"})
+    pending = state.mailbox.claim(player)
+    return JSONResponse(content={"status": "ok", "player": player, "messages": pending})
 
 
 @app.post("/v1/session/reset")

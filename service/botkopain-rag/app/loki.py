@@ -51,6 +51,10 @@ RATE_LIMIT_WINDOW_S = 600.0  # 10 minutes
 # job="minetest/luantiserver", service_name="luantiserver", pod="luantiserver-0".
 GAME_SELECTOR = '{job="minetest/luantiserver"}'
 CHAT_EXCLUSION = '!~ "(?i)chat *:"'
+# Lignes de connexion/déconnexion — TOUJOURS nominatives (« Zia [ip] joins game.
+# List of players: … »), ce qui satisfait l'exigence « ligne contenant un nom
+# d'utilisateur » même en mode liste (« qui s'est connecté ? »).
+CONNECTIONS_PATTERN = "(?i)(joins game|joined the game|leaves game|left the game|list of players)"
 _PLAYER_NAME_RE = re.compile(r"^[\w\-]{1,32}$", re.UNICODE)
 
 UNTRUSTED_HEADER = (
@@ -84,14 +88,22 @@ def escape_filter_term(term: str) -> str:
 def build_logql(player: str, minutes: int, filter_text: str = "") -> str:
     """Requête LogQL construite côté service — portée privacy FIGÉE.
 
-    Le sélecteur est fixe (luantiserver d'Un Monde Merveilleux), le nom du joueur
-    est TOUJOURS exigé, et les lignes de CHAT sont TOUJOURS exclues — quel que soit
-    le filtre libre (dont seule la présence est optionnelle)."""
+    Le sélecteur est fixe (luantiserver d'Un Monde Merveilleux) et les lignes de
+    CHAT sont TOUJOURS exclues, quel que soit le filtre libre. Deux modes :
+    - `player` fourni : seules les lignes contenant ce nom ;
+    - sans `player` (mode CONNEXIONS : « qui s'est connecté, pour combien de
+      temps ») : les lignes de connexion/déconnexion — qui contiennent
+      TOUJOURS un nom de joueur par construction (« Zia [ip] joins game… »).
+    """
     _ = minutes  # la fenêtre est portée par start/end, pas par le sélecteur
     query = GAME_SELECTOR
     player_term = (player or "").strip()[:FILTER_MAX_CHARS]
     if player_term:
         query += ' |~ "' + escape_filter_term(player_term) + '"'
+    else:
+        # Garantie « ligne contenant un nom d'utilisateur » : les lignes de
+        # connexion/déconnexion nomment le joueur avant l'événement.
+        query += ' |~ "' + CONNECTIONS_PATTERN + '"'
     query += " " + CHAT_EXCLUSION
     term = (filter_text or "").strip()[:FILTER_MAX_CHARS]
     if term:
@@ -100,7 +112,10 @@ def build_logql(player: str, minutes: int, filter_text: str = "") -> str:
 
 
 def validate_player(raw, default: str = "") -> str:
-    """Nom de joueur Luanti ; défaut (le demandeur authentifié) si absent/invalide."""
+    """Nom de joueur Luanti ; défaut (le demandeur authentifié) si absent/invalide.
+
+    Renvoyer "" ouvre le mode CONNEXIONS (aucun nom exigé : ce sont les lignes
+    de connexion, toujours nominatives)."""
     value = str(raw or "").strip()
     if value and _PLAYER_NAME_RE.match(value):
         return value
@@ -216,20 +231,19 @@ class RateLimiter:
 def search_loki_text(cfg, player: str, minutes: int, filter_text: str, allow_full_ips: bool) -> str:
     """Chaîne complète (fetch + format + redaction) ; texte injectable au prompt.
 
-    Privacy : le nom du joueur et l'exclusion des CHAT sont TOUJOURS dans la
-    requête. Le repli « filtre sans résultat » ne retire QUE le filtre libre —
-    jamais le joueur, jamais l'exclusion CHAT."""
+    Privacy : l'exclusion des CHAT est TOUJOURS dans la requête ; le mode sans
+    joueur (connexions) ne voit que les lignes de connexion nominatives. Le
+    repli « filtre sans résultat » ne retire QUE le filtre libre."""
     player = validate_player(player)
-    if not player:
-        return messages.LOKI_NO_RESULT
     entries = fetch_query_range(cfg, build_logql(player, minutes, filter_text), minutes)
     note = ""
     if not entries and filter_text:
         entries = fetch_query_range(cfg, build_logql(player, minutes, ""), minutes)
         if entries:
+            label = f"du joueur « {player} »" if player else "de connexion/déconnexion"
             note = (
-                f"[Note: aucune ligne ne contenait « {filter_text} » — voici les "
-                f"lignes du joueur « {player} » (hors CHAT) sans ce filtre.]"
+                f"[Note: aucune ligne ne contenait « {filter_text} » — voici les lignes "
+                f"{label} (hors CHAT) sans ce filtre.]"
             )
     body = format_log_output(entries, allow_full_ips=allow_full_ips)
     return (note + "\n" + body) if note else body

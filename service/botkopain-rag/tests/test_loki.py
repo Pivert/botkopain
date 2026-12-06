@@ -97,14 +97,25 @@ class SearchFallbackTests(unittest.TestCase):
             loki.fetch_query_range = original
         self.assertNotIn("Note", out)
 
-    def test_empty_without_player(self):
+    def test_connections_mode_without_player(self):
+        """Sans player → mode CONNEXIONS : la requête part, nominative par construction."""
+        calls = []
         original = loki.fetch_query_range
-        loki.fetch_query_range = lambda *a, **k: (_ for _ in ()).throw(AssertionError("ne doit pas fetch"))
+
+        def fake_fetch(cfg, logql, minutes, now=None):
+            calls.append(logql)
+            return [(1700000000.0, "Zia [10.0.0.1] joins game. List of players: Zia")]
+
+        loki.fetch_query_range = fake_fetch
         try:
             out = loki.search_loki_text(load_config(), "", 60, "", False)
         finally:
             loki.fetch_query_range = original
-        self.assertTrue(out)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(loki.CONNECTIONS_PATTERN, calls[0])
+        self.assertIn(loki.CHAT_EXCLUSION, calls[0])
+        self.assertNotIn("10.0.0.1", out)  # IP masquée sans admin
+        self.assertIn("joins game", out)
 
 
 if __name__ == "__main__":

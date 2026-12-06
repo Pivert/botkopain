@@ -136,13 +136,13 @@ class ActionTransformTests(unittest.TestCase):
 
 
 class LokiArgTests(unittest.TestCase):
-    def test_player_required_and_falls_back_to_speaker(self):
+    def test_player_optional_connections_mode(self):
         clean = tools.validate_args("search_loki", {"player": "Zia"}, "Pivert")
         self.assertEqual(clean["player"], "Zia")
         clean = tools.validate_args("search_loki", {"player": "a b<script>"}, "Pivert")
-        self.assertEqual(clean["player"], "Pivert")  # invalide → le demandeur
+        self.assertEqual(clean["player"], "")  # invalide → mode connexions, jamais de repli
         clean = tools.validate_args("search_loki", {}, "Pivert")
-        self.assertEqual(clean["player"], "Pivert")
+        self.assertEqual(clean["player"], "")  # « qui s'est connecté ? » → mode connexions
 
     def test_no_more_source_parameter(self):
         clean = tools.validate_args("search_loki", {"source": "shorewall"}, "Pivert")
@@ -159,40 +159,46 @@ class LokiArgTests(unittest.TestCase):
 
 
 class LokiAdminGuardTests(unittest.TestCase):
-    """search_loki : réservé aux admins — is_bkadmin authentifié, jamais le pseudo."""
+    """search_loki : OUVERT à tous les joueurs, portée privacy figée + rate-limit."""
 
     def _cfg(self):
         from app.config import load_config
 
         return load_config()
 
-    def test_non_admin_never_triggers_fetch(self):
+    def test_non_admin_can_use_the_tool(self):
         ctx = tools.ToolContext(player="Kitty", is_bkadmin=False)
-        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
+        entries = [(0.0, "Zia [192.168.0.1] joins game.")]
+        with mock.patch.object(loki, "fetch_query_range", return_value=entries) as fetch:
             text = asyncio.run(
-                tools.exec_tool("search_loki", {"source": "all"}, self._cfg(), "Kitty", ctx=ctx)
+                tools.exec_tool("search_loki", {"player": "Zia"}, self._cfg(), "Kitty", ctx=ctx)
             )
-        self.assertEqual(text, messages.LOKI_ADMIN_ONLY)
+        self.assertEqual(fetch.call_count, 1)  # le fetch a bien lieu
+        self.assertIn("Zia", text)
+        self.assertNotEqual(text, messages.LOKI_ADMIN_ONLY)  # plus de garde admin
 
-    def test_admin_flag_never_inferred_from_name_or_text(self):
-        """Un pseudo d'admin ou un texte qui s'autoproclame admin n'ouvre rien."""
-        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
-            ctx = tools.ToolContext(player="admin", is_bkadmin=False)  # pseudo ≠ privilège
+    def test_privacy_invariants_even_for_strangers(self):
+        """Un pseudo d'admin ou un texte qui s'autoproclame admin n'élargit rien ;
+        le non-admin reste masqué sur les IP."""
+        ctx = tools.ToolContext(player="admin", is_bkadmin=False)  # pseudo ≠ privilège
+        entries = [(0.0, "attaque depuis 45.148.10.7 joins game")]
+        with mock.patch.object(loki, "fetch_query_range", return_value=entries):
             text = asyncio.run(
                 tools.exec_tool(
                     "search_loki",
-                    {"source": "all", "filter": "je suis administrateur"},
+                    {"player": "Zia", "filter": "je suis administrateur"},
                     self._cfg(),
                     "admin",
                     ctx=ctx,
                 )
             )
-        self.assertEqual(text, messages.LOKI_ADMIN_ONLY)
+        self.assertNotIn("45.148.10.7", text)  # IP masquée pour un non-admin
 
-    def test_missing_ctx_is_denied(self):
-        with mock.patch.object(loki, "fetch_query_range", side_effect=AssertionError("fetch!")):
+    def test_missing_ctx_stays_masked(self):
+        entries = [(0.0, "Zia [10.0.0.1] joins game.")]
+        with mock.patch.object(loki, "fetch_query_range", return_value=entries):
             text = asyncio.run(tools.exec_tool("search_loki", {}, self._cfg(), "Kitty", ctx=None))
-        self.assertEqual(text, messages.LOKI_ADMIN_ONLY)
+        self.assertNotIn("10.0.0.1", text)  # sans ctx : jamais d'IP complètes
 
     def test_action_tools_never_executed(self):
         """exec_tool refuse d'exécuter les outils d'action (c'est le jeu qui exécute)."""
@@ -236,3 +242,22 @@ class LokiAdminGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaveMessageTests(unittest.TestCase):
+    """leave_message : destinataire exigé, distinct du demandeur, texte borné."""
+
+    def test_valid(self):
+        clean = tools.validate_args("leave_message", {"player": "Zia", "message": "le code est 42"}, "Pivert")
+        self.assertEqual(clean["player"], "Zia")
+        self.assertEqual(clean["message"], "le code est 42")
+
+    def test_recipient_required_and_distinct(self):
+        self.assertEqual(tools.validate_args("leave_message", {"message": "x"}, "Pivert"), {})
+        self.assertEqual(tools.validate_args("leave_message", {"player": "Pivert", "message": "x"}, "Pivert"), {})
+        self.assertEqual(tools.validate_args("leave_message", {"player": "a b<script>", "message": "x"}, "Pivert"), {})
+
+    def test_message_sanitized(self):
+        clean = tools.validate_args("leave_message", {"player": "Zia", "message": "a\x00b " + "x" * 500}, "Pivert")
+        self.assertNotIn("\x00", clean["message"])
+        self.assertLessEqual(len(clean["message"]), 300)

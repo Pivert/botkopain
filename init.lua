@@ -1202,6 +1202,36 @@ minetest.register_chatcommand("deaths_time", {
     end,
 })
 
+-- Livraison des messages en attente quand un joueur se connecte (privé).
+-- Garde anti-crash : pcall complet (leçon prod) — jamais de crash serveur.
+minetest.register_on_joinplayer(function(player)
+    minetest.after(2, function()
+        local ok, err = pcall(function()
+            local name = player and player:get_player_name()
+            if not name or name == bot_name then
+                return
+            end
+            botkopain_ai.claim_messages(name, function(messages)
+                local ok_send, err_send = pcall(function()
+                    if type(messages) ~= "table" or #messages == 0 then
+                        return
+                    end
+                    for _, msg in ipairs(messages) do
+                        minetest.chat_send_player(name,
+                            "✉ Message de " .. tostring(msg.sender or "?") .. " : " .. tostring(msg.text or ""))
+                    end
+                end)
+                if not ok_send then
+                    minetest.log("error", "[BotKopain] Erreur livraison messages : " .. tostring(err_send))
+                end
+            end)
+        end)
+        if not ok then
+            minetest.log("error", "[BotKopain] Erreur interne (joinplayer, protégée) : " .. tostring(err))
+        end
+    end)
+end)
+
 -- Pas de salutation automatique à la connexion - le bot répond seulement aux salutations explicites
 -- avec une limite de 24 heures entre chaque salutation par joueur
 

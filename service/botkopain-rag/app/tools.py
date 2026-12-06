@@ -24,19 +24,30 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from . import loki, messages
+from . import mailbox
 from .config import Config
 
 TOOL_NAME = "search_death_coordinates"
 TOOL_SEARCH_LOKI = "search_loki"
 TOOL_CREATE_AREA = "create_area"
 TOOL_REQUEST_REMOVE_AREA = "request_remove_area"
+TOOL_LEAVE_MESSAGE = "leave_message"
 
-EXECUTED_TOOLS = {TOOL_NAME, TOOL_SEARCH_LOKI}
+EXECUTED_TOOLS = {TOOL_NAME, TOOL_SEARCH_LOKI, TOOL_LEAVE_MESSAGE}
 ACTION_TOOLS = {TOOL_CREATE_AREA, TOOL_REQUEST_REMOVE_AREA}
 ALLOWED_TOOLS = EXECUTED_TOOLS | ACTION_TOOLS
 
 # Tolérant aux coquilles du modèle observées en réel : TOOOL_CALL, TOOLCALL, tool call...
 _TOOL_CALL_RE = re.compile(r"T?O{1,3}L[_\s]?CALL\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)", re.IGNORECASE)
+
+# Boîte à messages injectée au démarrage (app.main) — restera None si indisponible.
+mailbox_store = None
+
+
+def set_mailbox_store(store) -> None:
+    """Injection de la MailboxStore (persistance des messages à livrer)."""
+    global mailbox_store
+    mailbox_store = store
 _KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^,\s]+))")
 _USERNAME_RE = re.compile(r"^[\w \-]{1,32}$", re.UNICODE)
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?$")
@@ -104,10 +115,17 @@ def validate_args(name: str, raw_args: dict, default_username: str) -> dict:
         return clean
     if name == TOOL_SEARCH_LOKI:
         return {
-            "player": loki.validate_player(raw_args.get("player"), default_username),
+            # player ABSENT = mode CONNEXIONS (« qui s'est connecté ») — jamais de
+            # repli silencieux sur le demandeur, qui fausserait la réponse.
+            "player": loki.validate_player(raw_args.get("player"), ""),
             "minutes": loki.validate_minutes(raw_args.get("minutes")),
             "filter": loki.validate_filter(raw_args.get("filter")),
         }
+    if name == TOOL_LEAVE_MESSAGE:
+        recipient = loki.validate_player(raw_args.get("player"), "")
+        if not recipient or recipient == default_username:
+            return {}  # destinataire exigé et distinct de l'expéditeur
+        return {"player": recipient, "message": mailbox.sanitize_text(raw_args.get("message"))}
     if name == TOOL_REQUEST_REMOVE_AREA:
         area_raw = (raw_args.get("area_id") or "").strip()
         if area_raw.isdigit():
@@ -183,6 +201,8 @@ async def exec_tool(name: str, args: dict, cfg: Config, default_username: str, c
         )
     if name == TOOL_SEARCH_LOKI:
         return await _exec_search_loki(args, cfg, ctx)
+    if name == TOOL_LEAVE_MESSAGE:
+        return await _exec_leave_message(args, cfg, ctx)
     if not cfg.bones_url:
         raise ToolUnavailable("service Bones non configuré")
     clean = validate_args(name, args, default_username)
@@ -209,12 +229,12 @@ async def exec_tool(name: str, args: dict, cfg: Config, default_username: str, c
 
 
 async def _exec_search_loki(args: dict, cfg: Config, ctx: ToolContext | None) -> str:
-    """search_loki : réservé aux admins (is_bkadmin authentifié, jamais le pseudo)."""
-    if ctx is None or not ctx.is_bkadmin:
-        return messages.LOKI_ADMIN_ONLY
-    if ctx.limiter is not None and not ctx.limiter.allow(ctx.player.lower()):
+    """search_loki : ouvert à TOUS les joueurs, portée privacy figée (jeu + hors
+    CHAT + lignes nominatives). IP complètes seulement privé+admin ; rate-limit."""
+    if ctx is not None and ctx.limiter is not None and not ctx.limiter.allow(ctx.player.lower()):
         return messages.LOKI_RATE_LIMITED
-    clean = validate_args(TOOL_SEARCH_LOKI, args, ctx.player)
+    speaker = ctx.player if ctx is not None else ""
+    clean = validate_args(TOOL_SEARCH_LOKI, args, speaker)
     try:
         return await asyncio.to_thread(
             loki.search_loki_text,
@@ -222,8 +242,25 @@ async def _exec_search_loki(args: dict, cfg: Config, ctx: ToolContext | None) ->
             clean["player"],
             clean["minutes"],
             clean["filter"],
-            ctx.allow_full_ips,
+            bool(ctx is not None and ctx.allow_full_ips),
         )
     except Exception as exc:  # noqa: BLE001 - Loki injoignable : message jouable, pas de crash
         logging.getLogger("botkopain-rag").warning("search_loki indisponible : %s", exc)
         return messages.LOKI_UNAVAILABLE
+
+
+async def _exec_leave_message(args: dict, cfg: Config, ctx: ToolContext | None) -> str:
+    """leave_message : « dis à X que… » — livré à X en privé quand il se connecte."""
+    sender = ctx.player if ctx is not None else "joueur"
+    clean = validate_args(TOOL_LEAVE_MESSAGE, args, sender)
+    if not clean:
+        return "Indique le destinataire du message (un autre joueur) et son contenu."
+    if mailbox_store is None:
+        return "La boîte à messages est indisponible pour le moment."
+    result = mailbox_store.store(clean["player"], sender, clean["message"])
+    if result is None:
+        return "Message trop court ou destinataire inconnu, rien n'a été enregistré."
+    return (
+        f"Message enregistré pour {clean['player']} ({len(clean['message'])} caractères) : "
+        "il lui sera livré en privé à sa prochaine connexion."
+    )

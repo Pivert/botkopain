@@ -398,4 +398,28 @@ function ai.add_knowledge(author, payload, callback)
     end)
 end
 
+-- Récupère les messages en attente du joueur (livraison à la connexion)
+function ai.claim_messages(player_name, callback)
+    if not http_api then
+        callback({})
+        return
+    end
+    http_api.fetch({
+        url = SERVICE_URL .. "/v1/messages/claim",
+        method = "POST",
+        data = minetest.write_json({player = player_name}),
+        extra_headers = {"Content-Type: application/json"},
+        timeout = 8
+    }, function(result)
+        local messages = {}
+        if result and result.succeeded and result.code == 200 and result.data then
+            local ok, body = pcall(minetest.parse_json, result.data)
+            if ok and type(body) == "table" and type(body.messages) == "table" then
+                messages = body.messages
+            end
+        end
+        callback(messages)
+    end)
+end
+
 return ai
