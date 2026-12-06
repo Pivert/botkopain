@@ -136,18 +136,24 @@ class ActionTransformTests(unittest.TestCase):
 
 
 class LokiArgTests(unittest.TestCase):
-    def test_source_allowlist(self):
-        clean = tools.validate_args("search_loki", {"source": "shorewall"}, "")
-        self.assertEqual(clean["source"], "shorewall")
-        clean = tools.validate_args("search_loki", {"source": "DROP TABLE"}, "")
-        self.assertEqual(clean["source"], "all")
+    def test_player_required_and_falls_back_to_speaker(self):
+        clean = tools.validate_args("search_loki", {"player": "Zia"}, "Pivert")
+        self.assertEqual(clean["player"], "Zia")
+        clean = tools.validate_args("search_loki", {"player": "a b<script>"}, "Pivert")
+        self.assertEqual(clean["player"], "Pivert")  # invalide → le demandeur
+        clean = tools.validate_args("search_loki", {}, "Pivert")
+        self.assertEqual(clean["player"], "Pivert")
+
+    def test_no_more_source_parameter(self):
+        clean = tools.validate_args("search_loki", {"source": "shorewall"}, "Pivert")
+        self.assertNotIn("source", clean)  # portée jeu UNIQUEMENT — plus de sources
 
     def test_minutes_default_and_max(self):
-        self.assertEqual(tools.validate_args("search_loki", {}, "")["minutes"], 60)
-        self.assertEqual(tools.validate_args("search_loki", {"minutes": "99999"}, "")["minutes"], 1440)
+        self.assertEqual(tools.validate_args("search_loki", {}, "Pivert")["minutes"], 60)
+        self.assertEqual(tools.validate_args("search_loki", {"minutes": "99999"}, "Pivert")["minutes"], 1440)
 
     def test_filter_is_plain_text(self):
-        clean = tools.validate_args("search_loki", {"filter": "a\nb |~ \".*\""}, "")
+        clean = tools.validate_args("search_loki", {"filter": "a\nb |~ \".*\""}, "Pivert")
         self.assertNotIn("\n", clean["filter"])
         self.assertLessEqual(len(clean["filter"]), loki.FILTER_MAX_CHARS)
 

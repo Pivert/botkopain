@@ -104,7 +104,7 @@ def validate_args(name: str, raw_args: dict, default_username: str) -> dict:
         return clean
     if name == TOOL_SEARCH_LOKI:
         return {
-            "source": loki.validate_source(raw_args.get("source")),
+            "player": loki.validate_player(raw_args.get("player"), default_username),
             "minutes": loki.validate_minutes(raw_args.get("minutes")),
             "filter": loki.validate_filter(raw_args.get("filter")),
         }
@@ -214,12 +214,12 @@ async def _exec_search_loki(args: dict, cfg: Config, ctx: ToolContext | None) ->
         return messages.LOKI_ADMIN_ONLY
     if ctx.limiter is not None and not ctx.limiter.allow(ctx.player.lower()):
         return messages.LOKI_RATE_LIMITED
-    clean = validate_args(TOOL_SEARCH_LOKI, args, "")
+    clean = validate_args(TOOL_SEARCH_LOKI, args, ctx.player)
     try:
         return await asyncio.to_thread(
             loki.search_loki_text,
             cfg,
-            clean["source"],
+            clean["player"],
             clean["minutes"],
             clean["filter"],
             ctx.allow_full_ips,
