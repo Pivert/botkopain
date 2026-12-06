@@ -402,6 +402,9 @@ async def _handle_chat(
 
     # 2) Recherche élargie (BM25 + vecteurs) dans un pool de candidats
     final_k = cfg.rag_k * (2 if detail else 1)
+    # Recherche stricte (mots de la question seule) : son échec = trou de connaissance
+    # certain, quelle que soit la formulation de la réponse.
+    strict_hits = state.index.search(query, k=1)
     pool = state.index.search(query_expanded, k=max(final_k * 3, 24), embedder=state.embedder)
 
     # 3) Ré-ordonnancement par le modèle (slot auxiliaire), puis coupe au budget
@@ -417,8 +420,10 @@ async def _handle_chat(
     hits = pool[:final_k]
 
     # 3bis) Connaissances ajoutées au vol (/bkremember) : toujours prioritaires
+    knowledge_hit_count = 0
     if state.knowledge is not None:
         for item in state.knowledge.search(query, k=2):
+            knowledge_hit_count += 1
             hits = [
                 Hit(
                     source=f"connaissance (ajoutée par {item['author']} — {item['source']})",
@@ -484,10 +489,18 @@ async def _handle_chat(
     if not sessions.is_greeting(query):
         session.commit_turn(turn)
         state.store.commit(session)
-    # Évolution : « je ne sais pas » = trou de connaissance auto-détecté
-    if state.knowledge is not None and (not hits or knowledge_is_unsatisfactory(reply)):
-        reason = "aucun extrait documentaire" if not hits else "réponse insatisfaisante (je ne sais pas)"
-        state.knowledge.register_missing(query, reason)
+    # Évolution : « je ne sais pas » ou question strictement sans documentation
+    # = trou de connaissance auto-détecté (salutations et connaissances déjà
+    # enseignées via /bkremember exceptées).
+    if state.knowledge is not None and not sessions.is_greeting(query):
+        no_doc_support = not strict_hits and knowledge_hit_count == 0
+        if no_doc_support or not hits or knowledge_is_unsatisfactory(reply):
+            reason = (
+                "aucune documentation correspondante"
+                if no_doc_support
+                else ("aucun extrait documentaire" if not hits else "réponse insatisfaisante (je ne sais pas)")
+            )
+            state.knowledge.register_missing(query, reason)
     _schedule_compaction(state, session)
     _record_turn(state, session, request_id, player_name, usage, time.time() - started, hits)
     status_text = "ok" if reply != messages.FALLBACK_EMPTY else "degraded"
