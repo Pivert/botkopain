@@ -46,9 +46,10 @@ function ai.get_service_url()
     return SERVICE_URL
 end
 
--- Identifiant de session stable : <instance>:<joueur>
+-- Identifiant de session : <monde>:<joueur> (privé) ou <monde>:public (fil de salon).
+-- En multi-joueurs, les mentions bk: partagent un fil unique ; /bk reste personnel.
 -- (les historiques vivent côté service, avec TTL ; le préfixe évite les collisions local/prod)
-function ai.get_session_id(player_name)
+function ai.get_session_id(player_name, is_public)
     local prefix = SESSION_PREFIX
     if prefix == "" then
         -- Nom du monde = dossier du monde (get_worldpath existe partout ;
@@ -62,6 +63,9 @@ function ai.get_session_id(player_name)
         if prefix == "" then
             prefix = "local"
         end
+    end
+    if is_public then
+        return prefix .. ":public"
     end
     return prefix .. ":" .. player_name
 end
@@ -91,24 +95,30 @@ local function to_single_line(text)
 end
 
 -- Appel principal : interroge le service IA et rappelle callback(reply_text)
-function ai.ask(player_name, message, detail, callback)
+-- opts.is_public = true  → fil de salon partagé (monde:public)
+-- opts.room_messages     → ambiance du salon observée depuis la dernière réponse
+function ai.ask(player_name, message, detail, callback, opts)
     if not http_api then
         minetest.log("error", "[BotKopain] API HTTP non disponible - ajoutez 'secure.http_mods = botkopain' dans minetest.conf")
         callback("Erreur: API HTTP non disponible")
         return
     end
 
+    opts = opts or {}
     if detail == nil then
         detail = ai.wants_detail(message)
     end
 
     local payload = {
         request_id = tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999)),
-        session_id = ai.get_session_id(player_name),
+        session_id = ai.get_session_id(player_name, opts.is_public),
         player_name = player_name,
         query = (message or ""):sub(1, 500),
         detail = detail and true or false
     }
+    if opts.room_messages and #opts.room_messages > 0 then
+        payload.room_messages = opts.room_messages
+    end
     local json_data = minetest.write_json(payload)
     debug_log("POST " .. SERVICE_URL .. "/v1/chat " .. json_data)
 

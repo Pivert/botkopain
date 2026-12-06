@@ -110,6 +110,50 @@ class ContractTests(unittest.TestCase):
         self.assertIn("GRENADINE", body["result"], f"mémoire perdue : {body['result']}")
         self.assertNotIn("pas de mémoire", body["result"].lower())
 
+    def test_shared_room_thread(self):
+        """Multi-joueurs : le fil de salon (session partagé) est mémorisé pour tous."""
+        sid = "test-suite:salon"
+        _call("/v1/session/reset", {"session_id": sid})
+        _call(
+            "/v1/chat",
+            {
+                "request_id": "room1",
+                "session_id": sid,
+                "player_name": "Pivert",
+                "query": "retiens ce mot secret : GRENADINE",
+                "detail": False,
+            },
+        )
+        status, body = _call(
+            "/v1/chat",
+            {
+                "request_id": "room2",
+                "session_id": sid,
+                "player_name": "Kitty",
+                "query": "quel était le mot secret dont on parlait ?",
+                "detail": False,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("GRENADINE", body["result"], f"fil de salon perdu : {body['result']}")
+
+    def test_room_ambience_remembered(self):
+        """Observation : le chat ambiant (room_messages) doit être exploitable ensuite."""
+        sid = "test-suite:salon"
+        status, body = _call(
+            "/v1/chat",
+            {
+                "request_id": "amb1",
+                "session_id": sid,
+                "player_name": "Kitty",
+                "query": "de quoi parlait Kitty tout à l'heure ?",
+                "detail": False,
+                "room_messages": ["Kitty: mon bois préféré c'est le cerisier"],
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("cerisier", body["result"].lower(), f"ambiance ignorée : {body['result']}")
+
 
 if __name__ == "__main__":
     unittest.main()

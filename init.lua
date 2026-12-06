@@ -108,10 +108,15 @@ local function respond_to_mention(player_name, message)
         return
     end
 
-    -- Traiter comme une question normale
+    -- Traiter comme une question normale (fil de salon partagé en multi-joueurs)
+    local player_info = get_connected_players()
+    local is_public = player_info.count > 1
     botkopain_ai.ask(player_name, clean_message, nil, function(reply)
         minetest.chat_send_all("<"..bot_name.."> "..reply)
-    end)
+    end, {
+        is_public = is_public,
+        room_messages = is_public and drain_room_messages() or nil
+    })
 end
 
 -- Salutations françaises reconnues
@@ -165,6 +170,24 @@ local function generate_greeting(player_name, time_of_day)
     end
 
     return greeting .. " " .. player_name .. " ! 😊"
+end
+
+-- Ambiance du salon : les messages sans mention sont mémorisés (tampon) et
+-- injectés dans l'enveloppe du prochain tour — observation sans appel LLM.
+local ROOM_BUFFER_MAX = 15
+local room_buffer = {}
+
+local function note_room_message(name, message)
+    table.insert(room_buffer, (name .. ": " .. message):sub(1, 220))
+    while #room_buffer > ROOM_BUFFER_MAX do
+        table.remove(room_buffer, 1)
+    end
+end
+
+local function drain_room_messages()
+    local drained = room_buffer
+    room_buffer = {}
+    return drained
 end
 
 -- Session publique active
@@ -509,8 +532,9 @@ minetest.register_on_chat_message(function(name, message)
         minetest.log("action", "[BotKopain] Single player mode - using private history for " .. name)
         process_ai_request(name, message, false)
     else
-        -- Mode PUBLIC : historique partagé de la session
-        minetest.log("action", "[BotKopain] Multiple players - using public history")
+        -- Mode PUBLIC : le bot observe le salon (mémoire partagée au prochain tour)
+        minetest.log("action", "[BotKopain] Multiple players - salon observé (fil public)")
+        note_room_message(name, message)
         add_to_history("public", name, message, nil)
     end
 

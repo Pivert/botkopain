@@ -39,6 +39,17 @@ class TurnEnvelopeTests(unittest.TestCase):
         turn = prompting.build_turn_messages("Pivert", "t", [], "où sont mes os ?")
         self.assertEqual(prompting.turn_question(turn), "où sont mes os ?")
 
+    def test_room_ambience_in_envelope(self):
+        turn = prompting.build_turn_messages(
+            "Pivert", "t", [], "qu'est-ce que disait Kitty ?",
+            room_messages=["Kitty: mon préféré c'est le bois de cerisier"],
+        )
+        content = turn[0]["content"]
+        self.assertIn("[AMBIANCE_DU_SALON]", content)
+        self.assertIn("Kitty: mon préféré c'est le bois de cerisier", content)
+        # L'ambiance précède la question, qui reste en fin d'enveloppe
+        self.assertLess(content.index("[AMBIANCE_DU_SALON]"), content.index("[QUESTION_DU_JOUEUR]"))
+
     def test_query_truncated(self):
         turn = prompting.build_turn_messages("Pivert", "t", [], "q" * 900)
         self.assertIn("q" * prompting.MAX_QUERY_CHARS, turn[0]["content"])

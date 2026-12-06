@@ -120,6 +120,17 @@ def _writable_dir(directory: Path) -> bool:
         return False
 
 
+def _sanitize_room_messages(raw) -> list[str]:
+    """Ambiance du salon : 15 messages max, 220 caractères chacun, texte seul."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw[-15:]:
+        if isinstance(item, str) and item.strip():
+            out.append(" ".join(item.split())[:220])
+    return out
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cfg = load_config()
@@ -282,14 +293,18 @@ async def chat(request: Request) -> JSONResponse:
     except asyncio.TimeoutError:
         return JSONResponse(status_code=429, content=_fallback(request_id, result=messages.FALLBACK_BUSY))
     try:
-        code, response = await _handle_chat(state, session, request_id, player_name, query, detail)
+        code, response = await _handle_chat(
+            state, session, request_id, player_name, query, detail,
+            room_messages=_sanitize_room_messages(payload.get("room_messages")),
+        )
     finally:
         session.lock.release()
     return JSONResponse(status_code=code, content=response)
 
 
 async def _handle_chat(
-    state: AppState, session: Session, request_id: str, player_name: str, query: str, detail: bool
+    state: AppState, session: Session, request_id: str, player_name: str, query: str, detail: bool,
+    room_messages: list[str] | None = None,
 ) -> tuple[int, dict]:
     cfg = state.cfg
     max_tokens = cfg.llm_detail_max_tokens if detail else cfg.llm_max_tokens
@@ -328,9 +343,10 @@ async def _handle_chat(
         # Boucle de rétroaction : les questions sans extrait révèlent les trous du corpus.
         log.warning("aucun extrait documentaire pour: %r (joueur=%s)", query, player_name)
 
-    # 4) Le tour = enveloppe user figée (date, sources, question) — jamais réécrite ensuite
+    # 4) Le tour = enveloppe user figée (date, sources, ambiance du salon, question)
     turn = prompting.build_turn_messages(
-        player_name, tools.current_time_text(cfg.tz_name), hits, query, detail=detail
+        player_name, tools.current_time_text(cfg.tz_name), hits, query,
+        detail=detail, room_messages=room_messages,
     )
     prompt_messages = session.assemble(state.persona, turn)
 
