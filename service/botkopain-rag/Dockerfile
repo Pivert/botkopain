@@ -27,7 +27,12 @@ COPY --from=corpus /doc_fr /app/corpus/doc_fr
 RUN python indexing/build_index.py /app/corpus/doc_fr /app/index/rag.sqlite \
     && python -m unittest discover -s tests -t . -p 'test_*.py'
 
-RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin botkopain
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin botkopain \
+    && mkdir -p /data/sessions /app/embed-cache \
+    && chown -R 10001:10001 /data /app/embed-cache
+# /data/sessions doit être appartenir à 10001 : les volumes nommés/PVC héritent de
+# l'ownership du point de montage de l'image, sinon la persistance bascule en /tmp
+# (volatil) et l'historique meurt au redémarrage.
 USER 10001
 
 EXPOSE 5001
