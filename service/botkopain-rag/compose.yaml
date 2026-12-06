@@ -21,6 +21,8 @@ services:
       LLM_MODEL: ${LLM_MODEL:-Qwen4-35B-A3B}
       LLM_API_KEY: ${LLM_API_KEY:-}
       BONES_URL: ${BONES_URL:-}
+      LOKI_URL: ${LOKI_URL:-http://loki-gateway.loki.svc.cluster.local}
+      LOKI_TENANT: ${LOKI_TENANT:-monitoring}
       SESSION_TTL_MINUTES: ${SESSION_TTL_MINUTES:-10080}
       TZ: Europe/Paris
     restart: unless-stopped

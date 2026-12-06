@@ -206,6 +206,20 @@ class RateLimiter:
 
 
 def search_loki_text(cfg, source: str, minutes: int, filter_text: str, allow_full_ips: bool) -> str:
-    """Chaîne complète (fetch + format + redaction) ; texte injectable au prompt."""
+    """Chaîne complète (fetch + format + redaction) ; texte injectable au prompt.
+
+    Repli : si le filtre ne matche rien (le joueur parle français, les journaux
+    parlent en codes réseau — « bloqué » vs « DROP »), on rejoue SANS filtre pour
+    rester utile, avec une note explicite pour le modèle.
+    """
     entries = fetch_query_range(cfg, build_logql(source, minutes, filter_text), minutes)
-    return format_log_output(entries, allow_full_ips=allow_full_ips)
+    note = ""
+    if not entries and filter_text:
+        entries = fetch_query_range(cfg, build_logql(source, minutes, ""), minutes)
+        if entries:
+            note = (
+                f"[Note: aucune ligne ne contenait « {filter_text} » — voici les "
+                f"lignes les plus récentes de la source « {source} » sans filtre.]"
+            )
+    body = format_log_output(entries, allow_full_ips=allow_full_ips)
+    return (note + "\n" + body) if note else body

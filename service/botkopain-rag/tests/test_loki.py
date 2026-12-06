@@ -148,3 +148,40 @@ class RateLimiterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FallbackFilterTests(unittest.TestCase):
+    """Repli : filtre sans résultat → rejoué sans filtre, avec note."""
+
+    def test_fallback_when_filter_matches_nothing(self):
+        from app import loki as loki_mod
+        from app.config import load_config
+
+        calls = []
+        original = loki_mod.fetch_query_range
+
+        def fake_fetch(cfg, logql, minutes, now=None):
+            calls.append(logql)
+            return [] if 'DROP' in logql or 'bloqu' in logql else [(1700000000.0, "net-fw DROP IN=internet SRC=1.2.3.4")]
+
+        loki_mod.fetch_query_range = fake_fetch
+        try:
+            out = loki_mod.search_loki_text(load_config(), "shorewall", 60, "paquets bloqués", False)
+        finally:
+            loki_mod.fetch_query_range = original
+        self.assertEqual(len(calls), 2)  # 1 avec filtre, 1 sans
+        self.assertIn("Note", out)
+        self.assertIn("net-fw DROP", out)
+
+    def test_no_fallback_when_filter_hits(self):
+        from app import loki as loki_mod
+        from app.config import load_config
+
+        original = loki_mod.fetch_query_range
+        loki_mod.fetch_query_range = lambda cfg, logql, minutes, now=None: [(1700000000.0, "net-fw DROP")]
+        try:
+            out = loki_mod.search_loki_text(load_config(), "shorewall", 60, "DROP", False)
+        finally:
+            loki_mod.fetch_query_range = original
+        self.assertNotIn("Note", out)
+        self.assertIn("net-fw DROP", out)
