@@ -206,6 +206,38 @@ local function is_greeting(message)
     return true
 end
 
+-- Salutation PURE : le message ne contient qu'un mot de salutation (et
+-- éventuellement le nom du bot), sans rien d'autre. Dès qu'il reste un mot de
+-- contenu (« Salut BotKopain, qui est passé ? »), le message porte une demande
+-- et doit être interprété par le service IA, pas consommé par la salutation.
+local BOT_NAME_TOKENS = { "botkopain", "bk", "kopain" }
+
+local function is_pure_greeting(message)
+    local has_word = false
+    for word in message:lower():gmatch("%a+") do
+        has_word = true
+        local known = false
+        for _, greeting in ipairs(FRENCH_GREETINGS) do
+            if word == greeting:lower():gsub("[^%a]", "") then
+                known = true
+                break
+            end
+        end
+        if not known then
+            for _, token in ipairs(BOT_NAME_TOKENS) do
+                if word == token then
+                    known = true
+                    break
+                end
+            end
+        end
+        if not known then
+            return false  -- mot de contenu : ce n'est pas une salutation pure
+        end
+    end
+    return has_word
+end
+
 -- Générer une salutation personnalisée
 local function generate_greeting(player_name, time_of_day)
     local hour = tonumber(os.date("%H")) or 12
@@ -531,6 +563,12 @@ minetest.register_on_chat_message(function(name, message)
     end
 
     processed_messages[message] = true
+    -- Nettoyage programmé IMMÉDIATEMENT : un return anticipé (salutation pure,
+    -- mention…) ne doit jamais laisser le texte dans le drapeau anti-doublon,
+    -- sinon toute répétition du même message serait ignorée silencieusement.
+    minetest.after(0.1, function()
+        processed_messages[message] = nil
+    end)
 
     -- Compter les vrais joueurs (excluant le bot)
     local players = minetest.get_connected_players()
@@ -544,21 +582,19 @@ minetest.register_on_chat_message(function(name, message)
     -- Initialiser la session si nécessaire
     init_public_session()
 
-    -- Répondre uniquement aux salutations explicites (pas à la connexion) avec délai et limite temporelle
-    -- Mais permettre le traitement des messages composés qui contiennent à la fois une salutation et une question
+    -- Salutation PURE uniquement : réponse cadrée (1× / 48 h) et message consommé.
+    -- Une phrase composée (« Salut BotKopain, qui est passé ? ») contient une
+    -- vraie demande : elle doit être interprétée par le service IA, jamais
+    -- avalée par le gestionnaire de salutations.
     if is_greeting(message) then
-        local current_time = os.time()
-        local player_tracker = greeting_tracker[name] or {last_greeting = 0, count = 0}
+        if is_pure_greeting(message) then
+            local current_time = os.time()
+            local player_tracker = greeting_tracker[name] or {last_greeting = 0, count = 0}
 
-        -- Vérifier si assez de temps s'est écoulé (48 heures = 172800 secondes)
-        local time_since_last = current_time - player_tracker.last_greeting
+            -- Vérifier si assez de temps s'est écoulé (48 heures = 172800 secondes)
+            local time_since_last = current_time - player_tracker.last_greeting
 
-        -- Si le message contient aussi une question de mort/os/bones, on traite quand même le message
-        local contains_death_question = message:lower():find("mort") or message:lower():find("os") or message:lower():find("bones")
-
-        if time_since_last >= GREETING_INTERVAL or contains_death_question then  -- 48 heures en secondes OU question de mort
-            -- Mettre à jour le tracker seulement si c'est vraiment une salutation pure
-            if not contains_death_question then
+            if time_since_last >= GREETING_INTERVAL then
                 greeting_tracker[name] = {
                     last_greeting = current_time,
                     count = player_tracker.count + 1
@@ -572,17 +608,15 @@ minetest.register_on_chat_message(function(name, message)
                 minetest.after(3, function()
                     minetest.chat_send_all("<"..bot_name.."> "..greeting)
                 end)
-
-                -- Si c'est seulement une salutation, ne pas traiter davantage ce message
-                if not contains_death_question then
-                    return
-                end
-                -- Si c'est une salutation + question, continuer le traitement
+            else
+                local hours_remaining = math.ceil((GREETING_INTERVAL - time_since_last) / 3600)
+                minetest.log("action", "[BotKopain] Salutation ignorée pour " .. name .. " (trop récente: " .. math.floor(time_since_last/3600) .. "h < " .. math.floor(GREETING_INTERVAL/3600) .. "h, prochaine dans ~" .. hours_remaining .. "h)")
             end
-        else
-            local hours_remaining = math.ceil((GREETING_INTERVAL - time_since_last) / 3600)
-            minetest.log("action", "[BotKopain] Salutation ignorée pour " .. name .. " (trop récente: " .. math.floor(time_since_last/3600) .. "h < " .. math.floor(GREETING_INTERVAL/3600) .. "h, prochaine dans ~" .. hours_remaining .. "h)")
+            return  -- salutation pure : jamais transmise au service IA
         end
+
+        -- Salutation + demande : le message complet est transmis au service IA
+        minetest.log("action", "[BotKopain] Salutation + demande pour " .. name .. " : message transmis au service IA")
     end
 
     -- Gestion intelligente des transitions entre modes
@@ -617,10 +651,6 @@ minetest.register_on_chat_message(function(name, message)
         note_room_message(name, message)
         add_to_history("public", name, message, nil)
     end
-
-    minetest.after(0.1, function()
-        processed_messages[message] = nil
-    end)
 end)
 
 -- Commande /bk pour les messages privés
