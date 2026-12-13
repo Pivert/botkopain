@@ -1,7 +1,7 @@
 # BotKopain - Luanti Mod Development Guide
 
 ## Overview
-BotKopain is a French-speaking AI bot for Luanti (formerly Minetest). It uses the local containerized service `service/botkopain-rag` (SQLite FTS5 RAG over BotKopain_DocFR + llama.cpp LLM) for intelligent chat responses. It also includes a death coordinate search service (Bones).
+BotKopain is a French-speaking AI bot for Luanti (formerly Minetest). It uses the containerized service `botkopain-rag` (SQLite FTS5 RAG over BotKopain_DocFR + llama.cpp LLM) for intelligent chat responses. It also includes a death coordinate search service (Bones). NOTE: the `botkopain-rag` service source lives in the pivertIaC repo (`docker/botkopain-rag/`), NOT in this mod repo.
 
 ## Build/Test Commands
 **No build process** - This is a Lua mod that runs directly in Luanti.
@@ -77,7 +77,7 @@ This only checks syntax — always complete with an in-game test (see above).
 
 ### French Language Requirements
 - All user-facing messages MUST be in French
-- Bot responses must be in French (enforced by the persona in service/botkopain-rag/prompts/persona.md)
+- Bot responses must be in French (enforced by the persona in pivertIaC `docker/botkopain-rag/prompts/persona.md`)
 - Use proper French punctuation and accents
 
 ### Configuration
@@ -96,5 +96,5 @@ botkopain_ai_url = http://127.0.0.1:5001   # prod: http://botkopain-rag:5001
 ## Dependencies
 - `default` mod (specified in mod.conf)
 - HTTP API (must be enabled in minetest.conf)
-- botkopain-rag service running (see service/botkopain-rag/README.md; LLM_API_KEY in its .env)
+- botkopain-rag service running (source + ops: pivertIaC `docker/botkopain-rag/` + `k8s/luanti/RUNBOOK-BOTKOPAIN.md`; prod LLM_API_KEY: k8s Secret `botkopain-rag-llm`)
 - External Python service (for death coordinate search - optional)

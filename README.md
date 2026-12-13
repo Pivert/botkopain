@@ -7,19 +7,24 @@ BotKopain est un bot joueur intelligent pour le serveur "Un Monde Merveilleux" d
 > - ✅ RAG local SQLite FTS5 sur `BotKopain_DocFR` (docs FR des mods, règles, livres de joueurs)
 > - ✅ Inférence via llama.cpp (`Qwen4-35B-A3B`, endpoint OpenAI-compatible)
 > - ✅ Service conteneurisé dédié : redémarrable sans impacter Luanti
-> - ✅ Persona déplacée dans `service/botkopain-rag/prompts/persona.md`
+> - ✅ Persona dans `docker/botkopain-rag/prompts/persona.md` (repo pivertIaC)
 
 ## 📋 Configuration requise
 
 ### 1. Service IA `botkopain-rag`
 
+Le service (FastAPI :5001, RAG + LLM) vit dans le repo d'infra **pivertIaC** :
+`docker/botkopain-rag/` (gitlab.com/pivert/HomeNetIaC, privé).
+
 ```bash
-cd service/botkopain-rag
-cp .env.example .env        # y mettre LLM_API_KEY
-docker compose up -d --build   # publié sur http://127.0.0.1:5001
+git clone git@gitlab.com:pivert/HomeNetIaC.git
+cd HomeNetIaC/docker/botkopain-rag
+cp .env.example .env          # dev local uniquement — y mettre LLM_API_KEY
+docker compose up -d --build  # publié sur http://127.0.0.1:5001
 ```
 
-Détails, contrat HTTP et déploiement Kubernetes : [`service/botkopain-rag/README.md`](service/botkopain-rag/README.md).
+En production il tourne dans RKE2 (ns `minetest`) : contrat HTTP, build/push et
+déploiement → `k8s/luanti/RUNBOOK-BOTKOPAIN.md` dans pivertIaC.
 
 ### 2. Configuration du mod
 
@@ -139,8 +144,8 @@ Moteur **100 % Lua** (déterministe, actif même si le service IA est en panne) 
 ## 🚨 Dépannage
 
 1. **« API HTTP non disponible »** : `secure.http_mods = botkopain` dans `minetest.conf`, redémarrage complet de Luanti.
-2. **« Je suis momentanément indisponible »** : le service IA ne répond pas — `docker compose ps` et `curl http://127.0.0.1:5001/readyz` dans `service/botkopain-rag/`.
-3. **Mauvaises réponses / pas de contexte** : `/bkstatus` (état du corpus), puis `docker compose up -d --build` pour reconstruire l'index si le corpus a changé.
+2. **« Je suis momentanément indisponible »** : le service IA ne répond pas — prod : `kubectl -n minetest logs deploy/botkopain-rag --tail=50` et `kubectl -n minetest get pod -l app=botkopain-rag` ; dev local : `docker compose ps` + `curl http://127.0.0.1:5001/readyz`.
+3. **Mauvaises réponses / pas de contexte** : `/bkstatus` (état du corpus) ; corpus changé → rebuild de l'image (`just push <tag>` dans pivertIaC `docker/botkopain-rag/` — procédure dans le runbook).
 4. **Coordonnées de mort indisponibles** : `BONES_URL` non configurée ou service Bones hors ligne (`/bkdiag`).
 
 ## 📁 Structure du mod
@@ -152,9 +157,11 @@ botkopain/
 ├── tools_http_fixed.lua      # Outils HTTP (coordonnées de mort, service Bones)
 ├── readbooks.lua             # Export des livres du monde
 ├── bookplayer_manager.lua    # Gestion des joueurs pour l'extraction
-├── service/botkopain-rag/    # Service IA : RAG FTS5 + LLM (conteneur dédié)
 └── mod.conf
 ```
+
+Le service IA `botkopain-rag` ne fait **pas** partie de ce repo : source et
+déploiement dans pivertIaC (`docker/botkopain-rag/`, `k8s/luanti/RUNBOOK-BOTKOPAIN.md`).
 
 ## 📝 Notes techniques
 
