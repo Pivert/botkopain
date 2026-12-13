@@ -38,6 +38,21 @@ end
 --  en Lua, un local n'existe pas avant sa déclaration)
 local areas_tools = dofile(minetest.get_modpath("botkopain") .. "/areas_tools.lua")
 
+-- Outils xban2 : actions ban_player / unban_player / ban_status — réservées
+-- bkadmin, TOUJOURS re-vérifiées côté jeu (le service IA ne fait que transmettre).
+local xban_tools = dofile(minetest.get_modpath("botkopain") .. "/xban_tools.lua")
+
+-- Aiguillage des actions du jeu : xban2 → xban_tools, zones → areas_tools.
+-- (déclaré AVANT respond_to_mention / process_ai_request / on_chat_message :
+--  en Lua, un local n'existe pas avant sa déclaration)
+local function execute_game_action(player_name, action)
+    local atype = (type(action) == "table") and action.type or nil
+    if xban_tools.handles(atype) then
+        return xban_tools.execute_action(player_name, action)
+    end
+    return areas_tools.execute_action(player_name, action)
+end
+
 -- Mode debug
 local debug_mode = false
 
@@ -146,7 +161,7 @@ local function respond_to_mention(player_name, message)
             -- 1) Résultat autoritatif du Lua (areas_tools) : publié AVANT le texte
             --    LLM — il ne doit jamais être devancé par ce dernier.
             if action then
-                local ok_act, result_msg = pcall(areas_tools.execute_action, player_name, action)
+                local ok_act, result_msg = pcall(execute_game_action, player_name, action)
                 if ok_act and result_msg then
                     minetest.chat_send_all("<"..bot_name.."> "..tostring(result_msg))
                 else
@@ -455,7 +470,7 @@ local function process_ai_request(player_name, message, is_public)
             -- 1) Résultat autoritatif du Lua (areas_tools) : publié AVANT le texte
             --    LLM — il ne doit jamais être devancé par ce dernier.
             if action then
-                local ok_act, result_msg = pcall(areas_tools.execute_action, player_name, action)
+                local ok_act, result_msg = pcall(execute_game_action, player_name, action)
                 if ok_act and result_msg then
                     if is_public then
                         minetest.chat_send_all("<"..bot_name.."> " .. tostring(result_msg))

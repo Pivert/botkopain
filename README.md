@@ -156,6 +156,7 @@ botkopain/
 ├── ai_client.lua             # Client HTTP du service IA (botkopain-rag)
 ├── tools_http_fixed.lua      # Outils HTTP (coordonnées de mort, service Bones)
 ├── readbooks.lua             # Export des livres du monde
+├── xban_tools.lua            # Actions xban2 : ban / unban / statut (bkadmin)
 ├── bookplayer_manager.lua    # Gestion des joueurs pour l'extraction
 └── mod.conf
 ```
