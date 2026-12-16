@@ -181,6 +181,122 @@ local function extract_single_action(actions)
     return action
 end
 
+-- ---------------------------------------------------------------------------
+-- Registre d'authentification Luanti : dernière connexion AUTORITATIVE.
+-- Loki ne garde que ~30 jours de journaux ; pour un joueur absent depuis des
+-- mois, l'outil last_login du service ne trouvait « aucune trace ». Le jeu
+-- expose la même donnée que /last-login via core.get_auth_handler().get_auth()
+-- (champ last_login, epoch). On envoie au service les entrées des joueurs
+-- mentionnés dans le message (et vus récemment, pour les relances).
+-- ---------------------------------------------------------------------------
+local AUTH_INDEX_TTL = 300
+local AUTH_RECENT_TTL = 1800
+local AUTH_LOOKUPS_MAX = 16
+local auth_index_cache = { at = 0, map = {} }
+local auth_recent = {}
+
+local function get_auth_name_index()
+    local now = os.time()
+    if now - auth_index_cache.at < AUTH_INDEX_TTL and next(auth_index_cache.map) ~= nil then
+        return auth_index_cache.map
+    end
+    local map = {}
+    pcall(function()
+        local handler = minetest.get_auth_handler()
+        if type(handler) ~= "table" or type(handler.iterate) ~= "function" then
+            return
+        end
+        local iter, state, ctrl = handler.iterate()
+        if type(iter) ~= "function" then
+            return
+        end
+        for name in iter, state, ctrl do
+            if type(name) == "string" and #name >= 1 and #name <= 32 then
+                map[name:lower()] = name
+            end
+        end
+    end)
+    auth_index_cache = { at = now, map = map }
+    return map
+end
+
+local function get_auth_last_login(canonical_name)
+    local ts = nil
+    pcall(function()
+        local handler = minetest.get_auth_handler()
+        if type(handler) ~= "table" or type(handler.get_auth) ~= "function" then
+            return
+        end
+        local entry = handler.get_auth(canonical_name)
+        if type(entry) == "table" and type(entry.last_login) == "number" then
+            ts = entry.last_login
+        end
+    end)
+    return ts
+end
+
+local function build_auth_last_logins(message, room_messages, speaker_name)
+    local index = get_auth_name_index()
+    local now = os.time()
+    local ordered = {}
+    local seen = {}
+
+    local function add_name(name)
+        if type(name) == "string" and not seen[name] then
+            seen[name] = true
+            table.insert(ordered, name)
+        end
+    end
+
+    local function scan(text)
+        if type(text) ~= "string" then
+            return
+        end
+        for token in text:gmatch("[%w_%-]+") do
+            local canon = index[token:lower()]
+            if canon then
+                add_name(canon)
+            end
+        end
+    end
+
+    scan(message)
+    if type(room_messages) == "table" then
+        for _, text in ipairs(room_messages) do
+            scan(text)
+        end
+    end
+    -- Noms vus récemment (relances « et elle ? »), expirés après 30 min.
+    for name, at in pairs(auth_recent) do
+        if now - at <= AUTH_RECENT_TTL then
+            add_name(name)
+        else
+            auth_recent[name] = nil
+        end
+    end
+    if type(speaker_name) == "string" then
+        add_name(index[speaker_name:lower()] or speaker_name)
+    end
+
+    local result = {}
+    local count = 0
+    for _, name in ipairs(ordered) do
+        if count >= AUTH_LOOKUPS_MAX then
+            break
+        end
+        local ts = get_auth_last_login(name)
+        if ts ~= nil then
+            result[name] = ts
+            count = count + 1
+            auth_recent[name] = now
+        end
+    end
+    if next(result) == nil then
+        return nil
+    end
+    return result
+end
+
 -- Appel principal : interroge le service IA et rappelle callback(reply_text, action)
 -- où action (facultative, max 1 par réponse) est à exécuter DÉTERMINISTEMENT via
 -- areas_tools AVANT de publier reply_text (le résultat Lua ne doit jamais être
@@ -227,6 +343,13 @@ function ai.ask(player_name, message, detail, callback, opts)
     }
     if opts.room_messages and #opts.room_messages > 0 then
         payload.room_messages = opts.room_messages
+    end
+    -- Registre d'authentification (dernière connexion autoritative, tous âges).
+    local ok_auth, auth_logins = pcall(
+        build_auth_last_logins, message, opts.room_messages, player_name
+    )
+    if ok_auth and type(auth_logins) == "table" then
+        payload.auth_last_logins = auth_logins
     end
     local json_data = minetest.write_json(payload)
     debug_log("POST " .. SERVICE_URL .. "/v1/chat " .. json_data)
